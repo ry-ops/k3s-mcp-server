@@ -17,7 +17,7 @@ Configuration via environment variables:
 
 Author: ry-ops
 License: MIT
-Version: 1.6.0
+Version: 1.6.1
 """
 
 import os
@@ -255,7 +255,10 @@ class K3sClient:
             "namespace": service.metadata.namespace,
             "type": service.spec.type,
             "cluster_ip": service.spec.cluster_ip,
-            "external_ips": service.spec.external_i_ps or [],
+            # kubernetes-client 36 renamed external_i_ps to external_ips (issue #22);
+            # read either so older installs keep working
+            "external_ips": (getattr(service.spec, "external_ips", None)
+                             or getattr(service.spec, "external_i_ps", None) or []),
             "ports": [
                 {
                     "name": p.name,
