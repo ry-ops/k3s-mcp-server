@@ -1,6 +1,6 @@
 # Architecture
 
-k3s-mcp-server is three Python modules: [`server.py`](../src/k3s_mcp_server/server.py) (client, core tools, router), [`api.py`](../src/k3s_mcp_server/api.py) (the wider API coverage and K3s kinds) and [`provision.py`](../src/k3s_mcp_server/provision.py) (cluster building over SSH). It turns MCP tool calls into Kubernetes API calls through the official Python client. It has no database, no cache and no state between calls. The kubeconfig decides which cluster it reaches and what it may do there.
+k3s-mcp-server is three Python modules: [`server.py`](../src/k3s_mcp_server/server.py) (client, core tools, router), [`api.py`](../src/k3s_mcp_server/api.py) (the wider API coverage and K3s kinds) and [`provision.py`](../src/k3s_mcp_server/provision.py) (cluster building over SSH), plus [`schemas.py`](../src/k3s_mcp_server/schemas.py) for output schemas. It turns MCP tool calls into Kubernetes API calls through the official Python client. It has no database, no cache and no state between calls. The kubeconfig decides which cluster it reaches and what it may do there.
 
 ```mermaid
 flowchart LR
@@ -61,7 +61,7 @@ sequenceDiagram
 
 ### Results and errors
 
-- Structured results are returned as pretty-printed JSON in a single `TextContent`. Logs and command output come back as plain text.
+- JSON results come back twice: as pretty-printed JSON in a `TextContent`, for clients that only read text, and as `structuredContent`. A list becomes `{"items": [...]}`, since structured results must be objects, and any notes go in `notes`. Every tool except `get_logs` and `execute_command` declares an `outputSchema` (in `schemas.py`): exact ones for `get_pods`, `get_deployments`, `get_nodes` and `get_events`, a plain object for the rest. Logs and command output are plain text only.
 - `apply_manifest` reports each document separately: `created`, `configured`, `unchanged`, or the API server's error message. One failing document doesn't stop the rest.
 - Any other exception, whether an API error, unsupported kind or bad YAML, becomes an MCP error result: `isError: true` with the text `Error executing <tool>: <message>`, with the API server's message (for example `deployments.apps is forbidden: User … cannot delete …`). Arguments that don't match a tool's input schema are rejected the same way before the tool runs.
 - When a result was cut, a `note:` line follows it: list calls read at most 1,000 objects (`get_pods` 500 by default), and `get_events` sorts the first 2,000 it reads.
@@ -157,6 +157,7 @@ These are properties of the current code, not of Kubernetes:
 ```
 src/k3s_mcp_server/server.py   K3sClient, the core tool definitions, router, entry points
 src/k3s_mcp_server/api.py      ApiCoverageMixin and the tools added in 1.7.0 (API_TOOLS, API_HANDLERS)
+src/k3s_mcp_server/schemas.py  output schemas and the structured-result shape
 src/k3s_mcp_server/__init__.py package metadata (__version__)
 deploy/rbac.yaml               least-privilege service account for the server
 deploy/rbac-node-ops.yaml      optional ClusterRole for cordon_node and uncordon_node

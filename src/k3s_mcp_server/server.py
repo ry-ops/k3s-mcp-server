@@ -66,6 +66,7 @@ from k3s_mcp_server.api import (
     collect_notes,
     redact_env,
 )
+from k3s_mcp_server.schemas import output_schema, structured
 
 # Configuration
 KUBECONFIG = os.getenv("KUBECONFIG", str(Path.home() / ".kube" / "config"))
@@ -1975,6 +1976,7 @@ for _tool in TOOLS + PROVISIONING_TOOLS:
         idempotent_hint=None if _read else _tool.name in IDEMPOTENT,
         open_world_hint=_tool.name in ("list_distributions", "plan_cluster", "create_cluster"),
     )
+    _tool.output_schema = output_schema(_tool.name)
 
 
 async def list_tools() -> list[Tool]:
@@ -2185,15 +2187,16 @@ async def _run(name: str, arguments: dict) -> Any:
 
 
 async def call_tool(name: str, arguments: Any) -> list[TextContent]:
-    """
-    Handle tool calls from Claude.
+    """Run a tool and return its text content; raises on failure."""
+    return (await _execute(name, arguments))[0]
 
-    Args:
-        name: Tool name
-        arguments: Tool arguments
+
+async def _execute(name: str, arguments: Any) -> tuple[list[TextContent], dict | None]:
+    """
+    Run a tool.
 
     Returns:
-        List of text content responses
+        The text content, and the structured result for tools with an output schema
     """
     try:
         # Get default namespace if not provided
@@ -2221,7 +2224,8 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent]:
                                                  "cluster_status", "plan_cluster", "create_cluster"):
             content.append(TextContent(type="text", text=f"cluster: {k3s.cluster_name}"))
         content.extend(TextContent(type="text", text=f"note: {n}") for n in notes)
-        return content
+        data = structured(result, notes) if output_schema(name) is not None else None
+        return content, data
 
     except Exception as e:
         # _on_call_tool turns this into a result with isError: true, so clients
@@ -2259,7 +2263,8 @@ async def _on_call_tool(ctx: ServerRequestContext, params: CallToolRequestParams
             where = ".".join(str(p) for p in problem.absolute_path)
             return _error(f"Input validation error{f' at {where}' if where else ''}: {problem.message}")
     try:
-        return CallToolResult(content=await call_tool(params.name, arguments))
+        content, data = await _execute(params.name, arguments)
+        return CallToolResult(content=content, structured_content=data)
     except Exception as e:
         return _error(str(e))
 

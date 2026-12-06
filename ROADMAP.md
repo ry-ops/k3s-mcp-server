@@ -68,7 +68,7 @@ Each item says **why** it matters. Strike an item through, or move it to **Done*
 3. ~~**A CHANGELOG.**~~ Done in 1.7.1: `CHANGELOG.md`. Releases are only in PR titles. Keep a `CHANGELOG.md` and tag each version.
 4. ~~**The MCP SDK pin.**~~ Done: the server runs on mcp 2.3 (`mcp>=2.3.0,<3`), still on the
    lowlevel `Server`, with `on_list_tools` and `on_call_tool` handlers. The `except TypeError`
-   fallback for `instructions` is gone. Structured output (§3.3) is next.
+   fallback for `instructions` is gone.
 5. ~~**The kubernetes-client range.**~~ Done in 1.7.0: CI tests 29.0.0 and the locked version. `kubernetes>=29.0.0` spans the 36.0.0 attribute rename that caused
    #22. Run CI on the lowest and the newest supported version, or raise the floor.
 
@@ -79,7 +79,7 @@ Each item says **why** it matters. Strike an item through, or move it to **Done*
    `execute_command`, `cordon_node`, `create_cluster`). Clients use them to decide what to confirm.
 2. ~~**Read-only mode.**~~ Done in 1.7.0. An env flag, `K3S_READ_ONLY=true`, that leaves out every tool that changes the
    cluster. RBAC already enforces this, but hiding the tools stops the model from trying them.
-3. **Structured output.** Return `structuredContent` with an `outputSchema` alongside the JSON text,
+3. ~~**Structured output.**~~ Done: every JSON tool returns `structuredContent` and declares an `outputSchema` (exact for pods, deployments, nodes and events). Was: Return `structuredContent` with an `outputSchema` alongside the JSON text,
    so clients can render results without parsing them.
 4. **A dispatch table instead of the `if/elif` chain** in `call_tool`. Map each tool to a handler and
    its defaults in one place, so a new tool is one entry, not three edits.

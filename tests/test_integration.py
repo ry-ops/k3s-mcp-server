@@ -14,6 +14,7 @@ import os
 import sys
 
 import pytest
+from jsonschema import Draft202012Validator
 
 KUBECONFIG = os.getenv("K3S_MCP_TEST_KUBECONFIG")
 pytestmark = pytest.mark.skipif(not KUBECONFIG, reason="K3S_MCP_TEST_KUBECONFIG not set")
@@ -41,9 +42,13 @@ async def test_every_argument_free_read_tool_succeeds(live):
         if tool.name not in live.READ_TOOLS or required or tool.name in SKIP:
             continue
         try:
-            await live.call_tool(tool.name, {})
+            _, data = await live._execute(tool.name, {})
         except Exception as e:  # collect them all
             failures[tool.name] = str(e)
+            continue
+        # The structured result must match the schema the tool declares
+        for problem in Draft202012Validator(tool.output_schema).iter_errors(data):
+            failures[tool.name] = f"output schema: {problem.message} at {list(problem.absolute_path)}"
     assert not failures
 
 
