@@ -3,7 +3,7 @@
 Notable changes to k3s-mcp-server. Versions follow [semantic versioning](https://semver.org/);
 each one has a [GitHub release](https://github.com/ry-ops/k3s-mcp-server/releases) with fuller notes.
 
-## Unreleased
+## 1.8.0 — 2026-12-06
 
 ### Added
 - **Structured output.** Every tool that returns JSON also returns it as `structuredContent`, and
