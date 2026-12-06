@@ -80,7 +80,7 @@
 | 🏗️ | `list_distributions` · `cluster_status` | Distributions it can build and their K3s versions; a cluster's nodes and Ready state without switching to it |
 | 🏗️ | `plan_cluster` · `create_cluster` | Check nodes over SSH, then build a K3s cluster and write its admin and scoped kubeconfigs. **Opt-in** with `K3S_PROVISIONING=true` |
 | 🔀 | `list_clusters` · `use_cluster` | The clusters in your kubeconfig folder and which is active; switch to another without a restart. Admin kubeconfigs (`*-admin.yaml`) are never offered. |
-| 👀 | `get_resource` | Any kind, including custom resources (K3s `HelmChart`s, Traefik `IngressRoute`s, cert-manager `Certificate`s): list with Ready status, or one whole object. Secrets are refused. |
+| 👀 | `get_resource` | Any kind, including custom resources (K3s `HelmChart`s, Traefik `IngressRoute`s, cert-manager `Certificate`s): list with Ready status, or one whole object with env values hidden. Secrets are refused. |
 | 👀 | `rollout_status` | Whether a Deployment, StatefulSet or DaemonSet has finished rolling out; can wait for it |
 | 👀 | `rollout_history` | A Deployment's, StatefulSet's or DaemonSet's revisions with images and change cause |
 | 👀 | `get_replicasets` · `get_hpas` · `get_pdbs` | ReplicaSets behind each rollout; autoscalers with current and target metrics; disruption budgets and how many evictions they allow now |
@@ -99,7 +99,7 @@
 | ✏️ | `patch_resource` | Merge, strategic or JSON patch on any object, with dry run |
 | ✏️ | `label_resource` · `annotate_resource` | Set or remove labels and annotations on any object; won't overwrite without `overwrite` |
 | ✏️ | `restart_pod` | Delete a pod so its controller recreates it |
-| ✏️ | `execute_command` | Run a command in a pod's container |
+| ✏️ | `execute_command` | Run a command in a pod's container; returns what has arrived after `timeout_seconds` (default 60) |
 | ✏️ | `apply_manifest` | Server-side apply of YAML: create or update any kind, several documents at once, with dry run and conflict reporting |
 | ✏️ | `delete_resource` | Delete an object of any kind, by kind or short name (`deploy`, `cm`, `pvc`), with dry run |
 | ✏️ | `rollout_restart` | Restart a Deployment, StatefulSet or DaemonSet with a rolling update |
@@ -204,6 +204,7 @@ The server tells your client on connect whether cluster building is on, so if yo
 | `K3S_KUBECONFIG_DIR` | `~/.kube/clusters` | A folder of kubeconfigs that `use_cluster` switches between, and where `create_cluster` writes new ones. Files ending in `-admin.yaml` are skipped. |
 | `K3S_PROVISIONING` | `false` | `true` adds `plan_cluster` and `create_cluster`, which run commands over SSH with your key. See [PROVISIONING.md](docs/PROVISIONING.md). |
 | `K3S_READ_ONLY` | `false` | `true` offers only the tools that read (plus `use_cluster`), and refuses the rest even if called |
+| `K3S_REQUEST_TIMEOUT` | `30` | Seconds before a Kubernetes API request gives up, per attempt; `0` waits forever |
 | `K3S_DEBUG` | `false` | Extra startup logging to stderr |
 
 <a id="guides"></a>
@@ -218,6 +219,7 @@ The server tells your client on connect whether cluster building is on, so if yo
 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) | How a call flows, namespace rules, every tool's API call and RBAC, known limits |
 | [deploy/rbac.yaml](deploy/rbac.yaml) | The service account, roles and bindings |
 | [deploy/rbac-node-ops.yaml](deploy/rbac-node-ops.yaml) | Optional: lets the server cordon, taint and drain nodes |
+| [CHANGELOG.md](CHANGELOG.md) | What changed in each version |
 
 <a id="troubleshooting"></a>
 

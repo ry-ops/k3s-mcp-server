@@ -25,22 +25,22 @@ Each item says **why** it matters. Strike an item through, or move it to **Done*
 
 ## 1. Fixes
 
-1. **Kubernetes calls block the event loop.** Every `async def` in `K3sClient` calls the synchronous
+1. ~~**Kubernetes calls block the event loop.**~~ Done in 1.7.1: each call runs on a worker thread. Every `async def` in `K3sClient` calls the synchronous
    client directly. A slow `get_logs`, `execute_command`, a large list, or `rollout_status` polling
    stalls the whole stdio server, including cancellations and pings. Wrap the calls in
    `asyncio.to_thread`, as `provision.py` already does.
-2. **No request timeouts.** No call passes `_request_timeout`, so an unreachable API server or a
+2. ~~**No request timeouts.**~~ Done in 1.7.1: `K3S_REQUEST_TIMEOUT` and `execute_command` `timeout_seconds`. No call passes `_request_timeout`, so an unreachable API server or a
    command that never exits (`execute_command` with `tail -f`, say) hangs the tool forever. Add a
    default timeout (env `K3S_REQUEST_TIMEOUT`) and a `timeout_seconds` argument on `execute_command`.
 3. ~~**Error messages dump the whole ApiException.**~~ Done in 1.7.0. The older methods (`get_pods`, `get_deployments`,
    `get_services`, `get_nodes`, `get_logs`, `get_events`, `describe_pod`, `execute_command`,
    `get_namespaces`, `get_cluster_info`, `_list`) format `{e}`, which includes the HTTP response headers.
    Use `_api_error_message` everywhere, as the newer tools do.
-4. **`get_resource` on a Pod (or any workload) returns literal env values.** `describe_pod` leaves
+4. ~~**`get_resource` on a Pod (or any workload) returns literal env values.**~~ Done in 1.7.1, and in `diff_manifest`. `describe_pod` leaves
    env out because it can hold credentials, but `get_resource kind=Pod name=…` returns the whole spec.
    Redact `env[].value` in pod specs and pod templates the same way, so the "no credentials in the
    conversation" rule holds across tools.
-5. **Output size is unbounded.** `get_logs` has no `limit_bytes`, and `tail_lines` has no cap. Lists
+5. ~~**Output size is unbounded.**~~ Done: `get_logs` caps in 1.7.0, list caps with a `note:` in 1.7.1. `get_logs` has no `limit_bytes`, and `tail_lines` has no cap. Lists
    (`get_pods` across all namespaces, `get_events`) have no server-side `limit`. A busy cluster can
    return more than a client can take. Cap the sizes and say so when the output is cut, the way
    `get_resource` reports `truncated`.
@@ -50,10 +50,10 @@ Each item says **why** it matters. Strike an item through, or move it to **Done*
 7. ~~**Services hide ServiceLB addresses.**~~ Done in 1.7.0 (`load_balancer`, and `get_servicelb`). `get_services` shows `spec.externalIPs` but not
    `status.loadBalancer.ingress`, which is where K3s ServiceLB (Klipper) puts the address of a
    LoadBalancer service: kubectl's EXTERNAL-IP column. Add `load_balancer` to the output.
-8. **The import exits the process.** `k3s = K3sClient()` runs at import and calls `sys.exit(1)` if
+8. ~~**The import exits the process.**~~ Done in 1.7.1: the server starts and reports a tool error. `k3s = K3sClient()` runs at import and calls `sys.exit(1)` if
    the kubeconfig is missing. That makes the module hard to test and gives the MCP client only a
    dead pipe. Create the client in `main()` and report a missing kubeconfig as a tool error.
-9. **Tool counts are hand-written in the docs.** `docs/QUICKSTART.md` still said 32 (fixed in 1.6.1;
+9. ~~**Tool counts are hand-written in the docs.**~~ Done in 1.7.1: `tests/test_hardening.py` checks them. `docs/QUICKSTART.md` still said 32 (fixed in 1.6.1;
    there are 34, or 36 with provisioning). The README badge and ARCHITECTURE.md will drift the same
    way with the next tool. Check the count in CI, or drop the number from the prose.
 10. ~~**`pyproject.toml` lint config is stale.**~~ Done: `[tool.ruff.lint]` in 1.7.0, and the 133 findings in `server.py` and `provision.py` fixed (124 by `ruff --fix`, 11 `raise … from` by hand). CI runs `ruff check src tests` and holds it at zero.
@@ -62,13 +62,13 @@ Each item says **why** it matters. Strike an item through, or move it to **Done*
 
 1. ~~**CI.**~~ Done: `.github/workflows/ci.yml` runs lint, unit tests (Python 3.10 to 3.14, and kubernetes-client 29.0.0, the floor), an integration job against `rancher/k3s` in Docker, and a build. Action SHAs are pinned. Was: there is no `.github/workflows`. Add one that runs `ruff`, `pytest`, and a build on pull
    requests, with action SHAs pinned (the git-steer ruleset expects that).
-2. **Tests.** `tests/` has one file. Add unit tests for the formatters, `_resolve_kind`,
+2. ~~**Tests.**~~ Mostly done in 1.7.0 and 1.7.1: unit tests, and an integration job against K3s in CI. `tests/` has one file. Add unit tests for the formatters, `_resolve_kind`,
    `_rollout_state`, and `call_tool` routing with a faked client, and run an integration job against a
    throwaway K3s (k3d or `rancher/k3s` in Docker) in CI.
-3. **A CHANGELOG.** Releases are only in PR titles. Keep a `CHANGELOG.md` and tag each version.
+3. ~~**A CHANGELOG.**~~ Done in 1.7.1: `CHANGELOG.md`. Releases are only in PR titles. Keep a `CHANGELOG.md` and tag each version.
 4. **The MCP SDK pin.** `mcp>=1.0.0,<2` holds the server on the 1.x low-level API. Plan a move to
    mcp 2.x (`MCPServer`) and test it. The `except TypeError` fallback for `instructions` can go then.
-5. **The kubernetes-client range.** `kubernetes>=29.0.0` spans the 36.0.0 attribute rename that caused
+5. ~~**The kubernetes-client range.**~~ Done in 1.7.0: CI tests 29.0.0 and the locked version. `kubernetes>=29.0.0` spans the 36.0.0 attribute rename that caused
    #22. Run CI on the lowest and the newest supported version, or raise the floor.
 
 ## 3. MCP improvements

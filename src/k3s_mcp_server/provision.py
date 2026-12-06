@@ -30,6 +30,8 @@ import yaml
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
 
+from k3s_mcp_server.api import apply_request_timeout
+
 NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$")
 K3S_CHANNELS_URL = "https://update.k3s.io/v1-release/channels"
 SERVICE_ACCOUNT = "k3s-mcp"
@@ -313,7 +315,7 @@ async def create_cluster(name: str, nodes: list[str], kubeconfig_dir: str, distr
     paths = _paths(kubeconfig_dir, name)
     _write_private(paths["admin_kubeconfig"], admin)
 
-    api = config.new_client_from_config_dict(admin)
+    api = apply_request_timeout(config.new_client_from_config_dict(admin))
     ready_nodes = await _wait_ready(api, expected=len(nodes))
 
     # The MCP's own identity, as in deploy/rbac.yaml
@@ -365,7 +367,7 @@ async def cluster_status(name: str, kubeconfig_dir: str) -> dict[str, Any]:
     path = _paths(kubeconfig_dir, name)["kubeconfig"]
     if not NAME_RE.fullmatch(name or "") or not os.path.exists(path):
         raise Exception(f"No cluster named {name!r} in {kubeconfig_dir}")
-    api = config.new_client_from_config(config_file=path)
+    api = apply_request_timeout(config.new_client_from_config(config_file=path))
     try:
         items = (await asyncio.to_thread(client.CoreV1Api(api).list_node)).items
         version = (await asyncio.to_thread(client.VersionApi(api).get_code)).git_version

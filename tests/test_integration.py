@@ -47,6 +47,12 @@ async def test_every_argument_free_read_tool_succeeds(live):
     assert not failures
 
 
+async def test_get_resource_by_name_defaults_the_namespace(live):
+    # The kubernetes Service lives in default; no namespace given
+    out = await live.call_tool("get_resource", {"kind": "service", "name": "kubernetes"})
+    assert '"name": "kubernetes"' in out[0].text
+
+
 async def test_explain_and_can_i(live):
     out = await live.call_tool("explain", {"kind": "deploy", "field": "spec.replicas"})
     assert '"type": "integer"' in out[0].text
