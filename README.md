@@ -57,7 +57,7 @@
 ## 🧰 Tools
 
 <p align="center">
-  <img src="docs/rbac.svg" width="100%" alt="Most tools look and some change things. With a view role, get_pods is allowed and delete_resource gets 403 Forbidden; with an edit role on one namespace, both are allowed there.">
+  <img src="docs/rbac.svg" width="100%" alt="68 cluster tools: 47 look and 21 change things, and K3S_READ_ONLY=true hides the 21. With a view role, get_pods is allowed and delete_resource gets 403 Forbidden; with an edit role on one namespace, both are allowed there.">
 </p>
 
 | | Tool | What it does |
