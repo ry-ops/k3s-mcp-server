@@ -6,6 +6,9 @@ each one has a [GitHub release](https://github.com/ry-ops/k3s-mcp-server/release
 ## Unreleased
 
 ### Added
+- **MCP resources and prompts.** Resources `k3s://cluster/info`, `health`, `nodes`, `namespaces` and
+  `api-resources`, and templates for a pod's details and a namespace's events, each backed by a read
+  tool. Prompts `diagnose_pod`, `check_rollout` and `namespace_changes`.
 - **Progress notifications** for long calls, when the client asks for them: `rollout_status` with
   `wait_seconds`, `wait_for`, `drain_node` (pods evicted, then pods still terminating) and
   `create_cluster` (each of its six steps).

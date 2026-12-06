@@ -42,17 +42,32 @@ from kubernetes.dynamic.exceptions import NotFoundError, ResourceNotFoundError
 from kubernetes.stream import stream
 from kubernetes.utils import parse_quantity
 from mcp.server import Server, ServerRequestContext
+from mcp.shared.exceptions import MCPError
 from mcp.types import (
+    INVALID_PARAMS,
     CallToolRequestParams,
     CallToolResult,
+    GetPromptRequestParams,
+    GetPromptResult,
+    ListPromptsResult,
+    ListResourcesResult,
+    ListResourceTemplatesResult,
     ListToolsResult,
     PaginatedRequestParams,
+    Prompt,
+    PromptArgument,
+    PromptMessage,
+    ReadResourceRequestParams,
+    ReadResourceResult,
+    Resource,
+    ResourceTemplate,
     TextContent,
+    TextResourceContents,
     Tool,
     ToolAnnotations,
 )
 
-from k3s_mcp_server import __version__, provision
+from k3s_mcp_server import __version__, provision, resources
 from k3s_mcp_server.api import (
     API_HANDLERS,
     API_TOOLS,
@@ -2224,12 +2239,68 @@ async def _on_call_tool(ctx: ServerRequestContext, params: CallToolRequestParams
         return _error(str(e))
 
 
+async def _on_list_resources(ctx: ServerRequestContext,
+                             params: PaginatedRequestParams | None) -> ListResourcesResult:
+    return ListResourcesResult(resources=[
+        Resource(uri=uri, name=name, description=description, mime_type="application/json")
+        for uri, (name, description, _, _) in resources.RESOURCES.items()])
+
+
+async def _on_list_resource_templates(ctx: ServerRequestContext,
+                                      params: PaginatedRequestParams | None) -> ListResourceTemplatesResult:
+    return ListResourceTemplatesResult(resource_templates=[
+        ResourceTemplate(uri_template=uri, name=name, description=description, mime_type="application/json")
+        for uri, name, description, _, _ in resources.TEMPLATES])
+
+
+async def _on_read_resource(ctx: ServerRequestContext, params: ReadResourceRequestParams) -> ReadResourceResult:
+    """A resource is a read tool's result; failures are JSON-RPC errors, as resources have no isError."""
+    uri = str(params.uri)
+    target = resources.resolve(uri)
+    if target is None:
+        raise MCPError(INVALID_PARAMS, f"Unknown resource: {uri}")
+    tool, arguments = target
+    try:
+        content = await call_tool(tool, arguments)
+    except Exception as e:
+        raise MCPError(INVALID_PARAMS, str(e)) from None
+    text = content[0].text
+    notes = [c.text for c in content[1:] if c.text.startswith("note: ")]
+    if notes:  # keep the resource valid JSON
+        text = json.dumps({"items" if text.lstrip().startswith("[") else "result": json.loads(text),
+                           "notes": [n[len("note: "):] for n in notes]}, indent=2)
+    return ReadResourceResult(contents=[TextResourceContents(uri=uri, text=text, mime_type="application/json")])
+
+
+async def _on_list_prompts(ctx: ServerRequestContext, params: PaginatedRequestParams | None) -> ListPromptsResult:
+    return ListPromptsResult(prompts=[
+        Prompt(name=name, description=description,
+               arguments=[PromptArgument(name=a, description=d, required=r) for a, d, r in args])
+        for name, (description, args, _) in resources.PROMPTS.items()])
+
+
+async def _on_get_prompt(ctx: ServerRequestContext, params: GetPromptRequestParams) -> GetPromptResult:
+    if params.name not in resources.PROMPTS:
+        raise MCPError(INVALID_PARAMS, f"Unknown prompt: {params.name}")
+    try:
+        description, text = resources.render_prompt(params.name, dict(params.arguments or {}), DEFAULT_NAMESPACE)
+    except ValueError as e:
+        raise MCPError(INVALID_PARAMS, str(e)) from None
+    return GetPromptResult(description=description, messages=[
+        PromptMessage(role="user", content=TextContent(type="text", text=text))])
+
+
 app = Server(
     "k3s-mcp-server",
     version=__version__,
     instructions=INSTRUCTIONS,
     on_list_tools=_on_list_tools,
     on_call_tool=_on_call_tool,
+    on_list_resources=_on_list_resources,
+    on_list_resource_templates=_on_list_resource_templates,
+    on_read_resource=_on_read_resource,
+    on_list_prompts=_on_list_prompts,
+    on_get_prompt=_on_get_prompt,
 )
 
 

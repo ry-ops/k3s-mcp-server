@@ -83,7 +83,7 @@ Each item says **why** it matters. Strike an item through, or move it to **Done*
    so clients can render results without parsing them.
 4. ~~**A dispatch table instead of the `if/elif` chain**~~ Done: `ROUTES` in `server.py` maps each tool
    to its handler and defaults, and a test requires exactly one route per tool.
-5. **Resources and prompts.** Expose cluster info and `api-resources` as MCP resources. Add prompts
+5. ~~**Resources and prompts.**~~ Done: five resources, two templates and three prompts (`resources.py`). Was: Expose cluster info and `api-resources` as MCP resources. Add prompts
    for common jobs: "why is this pod failing", "is this rollout healthy", "what changed in this
    namespace".
 6. ~~**Progress for long calls.**~~ Done: `rollout_status`, `wait_for`, `drain_node` and `create_cluster` send progress notifications. Was: `rollout_status` with `wait_seconds` and `create_cluster` should send
