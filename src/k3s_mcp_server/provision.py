@@ -2,7 +2,12 @@
 Build clusters over SSH and hand them to k3s-mcp-server.
 
 Phase 1 of the cluster provisioning design: a K3s provider. The first node
-becomes the single control-plane server, the rest join as agents.
+becomes a control-plane server (the first `servers` nodes, for a highly
+available control plane on embedded etcd), the rest join as agents.
+
+Each cluster built here gets <dir>/<name>.cluster.json: its hosts and their
+roles, the SSH user and key path, and the version. It holds no secrets; the
+tools that change an existing cluster (destroy_cluster, and later ones) read it.
 
 Secrets never leave this module in a result:
 - The join token is generated here and written to each node through stdin
@@ -24,6 +29,7 @@ import re
 import secrets
 import ssl
 import urllib.request
+from datetime import datetime, timezone
 from typing import Any
 
 import yaml
@@ -142,19 +148,57 @@ def _validate(name: str, distribution: str, hosts: list[str], kubeconfig_dir: st
 
 def _paths(kubeconfig_dir: str, name: str) -> dict[str, str]:
     return {"kubeconfig": os.path.join(kubeconfig_dir, f"{name}.yaml"),
-            "admin_kubeconfig": os.path.join(kubeconfig_dir, f"{name}-admin.yaml")}
+            "admin_kubeconfig": os.path.join(kubeconfig_dir, f"{name}-admin.yaml"),
+            "metadata": os.path.join(kubeconfig_dir, f"{name}.cluster.json")}
+
+
+HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.:-]{0,251}[A-Za-z0-9])?$")
+
+
+def _topology(nodes: list[str], servers: int, datastore: str, registration_address: str | None) -> None:
+    """Check the control-plane shape before touching any node."""
+    if datastore not in ("etcd", "sqlite"):
+        raise ValueError("datastore must be etcd or sqlite")
+    if not isinstance(servers, int) or servers < 1 or servers > len(nodes):
+        raise ValueError(f"servers must be between 1 and the number of nodes ({len(nodes)})")
+    if servers > 1 and servers % 2 == 0:
+        raise ValueError("Use an odd number of servers (1, 3, 5): etcd needs a majority to stay up, "
+                         f"so {servers} servers tolerate no more failures than {servers - 1}")
+    if servers > 1 and datastore == "sqlite":
+        raise ValueError("Several servers need the embedded etcd datastore; sqlite is single-server only")
+    if registration_address is not None and not HOST_RE.fullmatch(registration_address):
+        raise ValueError(f"Not a hostname or IP: {registration_address!r}")
+
+
+def load_metadata(kubeconfig_dir: str, name: str) -> dict[str, Any] | None:
+    """What create_cluster recorded about a cluster, or None for clusters built elsewhere."""
+    if not NAME_RE.fullmatch(name or ""):
+        raise ValueError(f"Not a cluster name: {name!r}")
+    path = _paths(kubeconfig_dir, name)["metadata"]
+    if not os.path.exists(path):
+        return None
+    with open(path) as f:
+        return json.load(f)
+
+
+def _write_metadata(path: str, data: dict[str, Any]) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
 
 
 async def plan_cluster(name: str, nodes: list[str], kubeconfig_dir: str, distribution: str = "k3s",
                        version: str = "stable", ssh_user: str = "ubuntu",
-                       ssh_key: str | None = None) -> dict[str, Any]:
+                       ssh_key: str | None = None, servers: int = 1, datastore: str = "etcd",
+                       registration_address: str | None = None) -> dict[str, Any]:
     """Check every node and list what create_cluster would do. Changes nothing."""
     _validate(name, distribution, nodes, kubeconfig_dir)
+    _topology(nodes, servers, datastore, registration_address)
     _install_env(version)
     minimum = DISTRIBUTIONS[0]
 
     async def probe(i: int, host: str) -> dict[str, Any]:
-        role = "server" if i == 0 else "agent"
+        role = "server" if i < servers else "agent"
         entry: dict[str, Any] = {"host": host, "role": role, "blockers": [], "warnings": []}
         rc, out, err = await SSH(host, ssh_user, ssh_key).run(PROBE, timeout=60)
         if rc != 0:
@@ -184,21 +228,39 @@ async def plan_cluster(name: str, nodes: list[str], kubeconfig_dir: str, distrib
     if dupes:
         blockers.append(f"Duplicate hostnames {', '.join(dupes)}: Kubernetes node names must be unique")
     paths = _paths(kubeconfig_dir, name)
+    endpoint = registration_address or nodes[0]
+    agents = len(nodes) - servers
+    first = (f"Install the K3s server on {nodes[0]} ({_install_env(version)}) with a generated join token"
+             + (", starting embedded etcd (cluster-init)" if datastore == "etcd" else ", on sqlite"))
+    steps = [first]
+    if servers > 1:
+        steps.append(f"Join {servers - 1} more server(s) one at a time ({', '.join(nodes[1:servers])}), "
+                     f"for a {servers}-member etcd that survives {(servers - 1) // 2} server failure(s)")
+    steps += [
+        f"Join {agents} agent(s) to https://{endpoint}:6443" if agents else "No agents to join",
+        "Wait until every node is Ready and CoreDNS is available",
+        f"Write the admin kubeconfig to {paths['admin_kubeconfig']} (mode 600; never offered by use_cluster)",
+        "Create the k3s-mcp service account (view + node reads cluster-wide, edit in the chosen namespaces)",
+        f"Write its scoped kubeconfig to {paths['kubeconfig']} (mode 600) for use_cluster, "
+        f"and the cluster's hosts to {paths['metadata']}",
+    ]
+    warnings = []
+    if servers > 1 and not registration_address:
+        warnings.append(f"No registration_address: agents and kubeconfigs use {nodes[0]}, so if that server "
+                        "is down, kubectl and new joins fail even though the cluster keeps running. Put a "
+                        "DNS name or load balancer in front of the servers and pass it as registration_address.")
     return {
         "name": name,
         "distribution": distribution,
         "version": version,
+        "servers": servers,
+        "datastore": datastore,
+        "api_server": f"https://{endpoint}:6443",
         "ready": not blockers,
         "blockers": blockers,
+        "warnings": warnings,
         "nodes": checks,
-        "steps": [
-            f"Install the K3s server on {nodes[0]} ({_install_env(version)}) with a generated join token",
-            f"Join {len(nodes) - 1} agent(s) to https://{nodes[0]}:6443" if len(nodes) > 1 else "No agents to join",
-            "Wait until every node is Ready and CoreDNS is available",
-            f"Write the admin kubeconfig to {paths['admin_kubeconfig']} (mode 600; never offered by use_cluster)",
-            "Create the k3s-mcp service account (view + node reads cluster-wide, edit in the chosen namespaces)",
-            f"Write its scoped kubeconfig to {paths['kubeconfig']} (mode 600) for use_cluster",
-        ],
+        "steps": steps,
     }
 
 
@@ -273,11 +335,13 @@ async def _wait_ready(api: client.ApiClient, expected: int, timeout: float = 600
 
 async def create_cluster(name: str, nodes: list[str], kubeconfig_dir: str, distribution: str = "k3s",
                          version: str = "stable", ssh_user: str = "ubuntu", ssh_key: str | None = None,
-                         edit_namespaces: list[str] | None = None) -> dict[str, Any]:
+                         edit_namespaces: list[str] | None = None, servers: int = 1, datastore: str = "etcd",
+                         registration_address: str | None = None) -> dict[str, Any]:
     """Build the cluster, then write its admin and scoped kubeconfigs. Returns paths, never secrets."""
     steps = 6
     report_progress(0, steps, f"Checking {len(nodes)} node(s) over SSH")
-    plan = await plan_cluster(name, nodes, kubeconfig_dir, distribution, version, ssh_user, ssh_key)
+    plan = await plan_cluster(name, nodes, kubeconfig_dir, distribution, version, ssh_user, ssh_key,
+                              servers, datastore, registration_address)
     if not plan["ready"]:
         raise Exception("plan_cluster found blockers: " + "; ".join(plan["blockers"]))
     edit_namespaces = edit_namespaces or ["default"]
@@ -285,20 +349,35 @@ async def create_cluster(name: str, nodes: list[str], kubeconfig_dir: str, distr
         if not NAME_RE.fullmatch(ns):
             raise ValueError(f"Not a namespace name: {ns!r}")
 
-    server_ip, agents = nodes[0], nodes[1:]
+    server_ips, agents = nodes[:servers], nodes[servers:]
+    server_ip = server_ips[0]
+    endpoint = registration_address or server_ip
     token = secrets.token_hex(32)
     install = f"curl -sfL https://get.k3s.io | sudo env {_install_env(version)} sh -s - "
     write_config = "sudo install -D -m 600 /dev/stdin /etc/rancher/k3s/config.yaml"
+    wait_kubeconfig = "sudo timeout 180 sh -c 'until [ -s /etc/rancher/k3s/k3s.yaml ]; do sleep 2; done'"
 
+    # Every server's certificate names every server and the registration address
+    base_cfg = {"token": token, "write-kubeconfig-mode": "0600",
+                "tls-san": [*server_ips, *([registration_address] if registration_address else [])]}
     server = SSH(server_ip, ssh_user, ssh_key)
-    server_cfg = yaml.safe_dump({"token": token, "write-kubeconfig-mode": "0600", "tls-san": [server_ip]})
+    server_cfg = {**base_cfg, **({"cluster-init": True} if datastore == "etcd" else {})}
     report_progress(1, steps, f"Installing the K3s server on {server_ip}")
-    await server.check(write_config, "writing the server config", stdin=server_cfg.encode())
+    await server.check(write_config, "writing the server config", stdin=yaml.safe_dump(server_cfg).encode())
     await server.check(install + "server", "installing the K3s server", timeout=900)
-    await server.check("sudo timeout 180 sh -c 'until [ -s /etc/rancher/k3s/k3s.yaml ]; do sleep 2; done'",
-                       "waiting for the server's kubeconfig", timeout=200)
+    await server.check(wait_kubeconfig, "waiting for the server's kubeconfig", timeout=200)
 
-    agent_cfg = yaml.safe_dump({"server": f"https://{server_ip}:6443", "token": token}).encode()
+    # More servers join the first directly, one at a time: etcd adds members one by one,
+    # and a registration address (say, a load balancer) may not route anywhere yet
+    for i, host in enumerate(server_ips[1:], start=2):
+        report_progress(1, steps, f"Joining server {i} of {servers} ({host})")
+        node = SSH(host, ssh_user, ssh_key)
+        cfg = {**base_cfg, "server": f"https://{server_ip}:6443"}
+        await node.check(write_config, "writing the server config", stdin=yaml.safe_dump(cfg).encode())
+        await node.check(install + "server", "joining the K3s server", timeout=900)
+        await node.check(wait_kubeconfig, "waiting for the server's kubeconfig", timeout=200)
+
+    agent_cfg = yaml.safe_dump({"server": f"https://{endpoint}:6443", "token": token}).encode()
 
     async def join(host: str) -> None:
         node = SSH(host, ssh_user, ssh_key)
@@ -312,7 +391,7 @@ async def create_cluster(name: str, nodes: list[str], kubeconfig_dir: str, distr
     # Admin kubeconfig: read over SSH, point it at the node, write it to disk only
     admin = yaml.safe_load(await server.check("sudo cat /etc/rancher/k3s/k3s.yaml", "reading the admin kubeconfig"))
     admin["clusters"][0]["name"] = name
-    admin["clusters"][0]["cluster"]["server"] = f"https://{server_ip}:6443"
+    admin["clusters"][0]["cluster"]["server"] = f"https://{endpoint}:6443"
     admin["users"][0]["name"] = f"{name}-admin"
     admin["contexts"][0] = {"name": f"{name}-admin", "context": {"cluster": name, "user": f"{name}-admin"}}
     admin["current-context"] = f"{name}-admin"
@@ -347,7 +426,7 @@ async def create_cluster(name: str, nodes: list[str], kubeconfig_dir: str, distr
 
     _write_private(paths["kubeconfig"], {
         "apiVersion": "v1", "kind": "Config",
-        "clusters": [{"name": name, "cluster": {"server": f"https://{server_ip}:6443",
+        "clusters": [{"name": name, "cluster": {"server": f"https://{endpoint}:6443",
                                                 "certificate-authority-data": ca}}],
         "users": [{"name": SERVICE_ACCOUNT, "user": {"token": sa_token}}],
         "contexts": [{"name": name, "context": {"cluster": name, "user": SERVICE_ACCOUNT,
@@ -355,13 +434,23 @@ async def create_cluster(name: str, nodes: list[str], kubeconfig_dir: str, distr
         "current-context": name,
     })
 
+    _write_metadata(paths["metadata"], {
+        "name": name, "distribution": distribution, "version": version, "datastore": datastore,
+        "servers": server_ips, "agents": agents, "registration_address": registration_address,
+        "api_server": f"https://{endpoint}:6443", "ssh_user": ssh_user, "ssh_key": ssh_key,
+        "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    })
+
     return {
         "name": name,
         "distribution": distribution,
-        "api_server": f"https://{server_ip}:6443",
+        "api_server": f"https://{endpoint}:6443",
+        "servers": len(server_ips),
+        "datastore": datastore,
         "nodes": ready_nodes,
         "kubeconfig": paths["kubeconfig"],
         "admin_kubeconfig": paths["admin_kubeconfig"],
+        "metadata": paths["metadata"],
         "ca_fingerprint": _fingerprint(ca),
         "edit_namespaces": edit_namespaces,
         "next": f"use_cluster with name {name!r} to manage it with the scoped identity",
@@ -388,5 +477,87 @@ async def cluster_status(name: str, kubeconfig_dir: str) -> dict[str, Any]:
         "version": n.status.node_info.kubelet_version,
         "control_plane": "node-role.kubernetes.io/control-plane" in (n.metadata.labels or {}),
     } for n in items]
-    return {"name": name, "version": version, "ready": f"{sum(n['ready'] for n in nodes)}/{len(nodes)}",
-            "nodes": nodes}
+    meta = load_metadata(kubeconfig_dir, name)
+    out = {"name": name, "version": version, "ready": f"{sum(n['ready'] for n in nodes)}/{len(nodes)}",
+           "nodes": nodes}
+    if meta:
+        out["built_by_create_cluster"] = {k: meta.get(k) for k in (
+            "servers", "agents", "datastore", "registration_address", "ssh_user", "created")}
+    return out
+
+
+# Destroy ---------------------------------------------------------------------
+
+_UNINSTALL = ("sudo sh -c 'if [ -x /usr/local/bin/k3s-uninstall.sh ]; then /usr/local/bin/k3s-uninstall.sh "
+              ">/dev/null 2>&1 && echo uninstalled=server; "
+              "elif [ -x /usr/local/bin/k3s-agent-uninstall.sh ]; then /usr/local/bin/k3s-agent-uninstall.sh "
+              ">/dev/null 2>&1 && echo uninstalled=agent; else echo uninstalled=none; fi'")
+_FIND = ("if [ -x /usr/local/bin/k3s-uninstall.sh ]; then echo found=server; "
+         "elif [ -x /usr/local/bin/k3s-agent-uninstall.sh ]; then echo found=agent; else echo found=none; fi; "
+         "echo hostname=$(hostname)")
+
+
+async def destroy_cluster(name: str, kubeconfig_dir: str, dry_run: bool = True,
+                          nodes: list[str] | None = None, ssh_user: str | None = None,
+                          ssh_key: str | None = None) -> dict[str, Any]:
+    """
+    Uninstall K3s from every node of a cluster and delete its kubeconfigs.
+
+    Defaults to a dry run that lists what it would remove. The files go only when
+    every node is uninstalled, so a run that fails partway can be repeated.
+    """
+    meta = load_metadata(kubeconfig_dir, name)
+    paths = _paths(kubeconfig_dir, name)
+    if nodes:
+        hosts = list(dict.fromkeys(nodes))
+    elif meta:
+        hosts = [*meta["servers"], *meta["agents"]]
+    else:
+        raise Exception(f"No record of {name!r} in {kubeconfig_dir} ({paths['metadata']} is missing): it was "
+                        "built before destroy_cluster existed, or elsewhere. Pass its nodes (and ssh_user, "
+                        "ssh_key) to say which machines to uninstall.")
+    user = ssh_user or (meta or {}).get("ssh_user") or "ubuntu"
+    key = ssh_key or (meta or {}).get("ssh_key")
+    files = [p for p in paths.values() if os.path.exists(p)]
+
+    async def find(host: str) -> dict[str, Any]:
+        rc, out, err = await SSH(host, user, key).run(_FIND, timeout=60)
+        if rc != 0:
+            return {"host": host, "error": f"SSH as {user} failed: "
+                                           f"{err.strip().splitlines()[-1] if err.strip() else f'exit {rc}'}"}
+        facts = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+        return {"host": host, "hostname": facts.get("hostname"), "k3s": facts.get("found")}
+
+    found = await asyncio.gather(*(find(h) for h in hosts))
+    if dry_run:
+        return {"name": name, "dry_run": True, "would_uninstall": found, "would_delete_files": files,
+                "next": "Nothing changed. Call destroy_cluster again with dry_run=false to do it; "
+                        "it can't be undone."}
+
+    async def uninstall(host: str) -> dict[str, Any]:
+        rc, out, err = await SSH(host, user, key).run(_UNINSTALL, timeout=600)
+        facts = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+        if rc != 0 or "uninstalled" not in facts:
+            tail = err.strip().splitlines()[-1] if err.strip() else f"exit {rc}"
+            return {"host": host, "ok": False, "error": tail}
+        return {"host": host, "ok": True, "removed": facts["uninstalled"]}
+
+    # Agents first, so none of them is left trying to reach a server that's gone
+    roles = {f["host"]: f.get("k3s") for f in found}
+    agent_hosts = [h for h in hosts if roles.get(h) == "agent"]
+    other_hosts = [h for h in hosts if h not in agent_hosts]
+    results = []
+    for group in (agent_hosts, other_hosts):
+        report_progress(len(results), len(hosts), f"Uninstalling K3s from {len(group)} node(s)")
+        results += await asyncio.gather(*(uninstall(h) for h in group))
+    failed = [r for r in results if not r["ok"]]
+    deleted = []
+    if not failed:
+        for p in files:
+            os.remove(p)
+            deleted.append(p)
+    return {
+        "name": name, "dry_run": False, "nodes": results, "deleted_files": deleted,
+        "status": "Destroyed" if not failed else
+        f"{len(failed)} node(s) failed; the kubeconfigs and record are kept so you can run destroy_cluster again",
+    }

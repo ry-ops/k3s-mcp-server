@@ -1502,16 +1502,18 @@ k3s = K3sClient()
 
 # What the client is told on connect, so a model asked to build a cluster knows
 # whether it can and why not
-PROVISIONING_TOOLS_NAMES = ["plan_cluster", "create_cluster"]
+PROVISIONING_TOOLS_NAMES = ["plan_cluster", "create_cluster", "destroy_cluster"]
 if PROVISIONING:
     PROVISIONING_STATUS = (
-        "Cluster building is ON (K3S_PROVISIONING=true). plan_cluster and create_cluster run root "
-        "commands over SSH with the user's key; no kubeconfig's RBAC limits them. Always run "
-        "plan_cluster first and show its steps and blockers before calling create_cluster."
+        "Cluster building is ON (K3S_PROVISIONING=true). plan_cluster, create_cluster and "
+        "destroy_cluster run root commands over SSH with the user's key; no kubeconfig's RBAC limits "
+        "them. Always run plan_cluster first and show its steps and blockers before calling "
+        "create_cluster. Run destroy_cluster as a dry run first, show what it would remove, and get "
+        "the user's go-ahead before dry_run=false."
     )
 else:
     PROVISIONING_STATUS = (
-        "Cluster building is OFF: plan_cluster and create_cluster are not available because "
+        "Cluster building is OFF: plan_cluster, create_cluster and destroy_cluster are not available because "
         "K3S_PROVISIONING is not set to true. They run root commands over SSH with the user's key, "
         "which no kubeconfig's RBAC can limit, so they are opt-in. If the user asks to build a "
         "cluster, tell them this and that enabling it means adding K3S_PROVISIONING=true to this "
@@ -1944,11 +1946,14 @@ TOOLS = [
 _NODES_SCHEMA = {
     "name": {"type": "string", "description": "Cluster name: lowercase letters, digits and '-', e.g. lab2"},
     "nodes": {"type": "array", "items": {"type": "string"},
-              "description": "Node IPs or hostnames reachable over SSH; the first becomes the control-plane server, the rest join as agents"},
+              "description": "Node IPs or hostnames reachable over SSH; the first 'servers' of them become control-plane servers, the rest join as agents"},
     "distribution": {"type": "string", "enum": ["k3s"], "description": "Distribution (default k3s; see list_distributions)"},
     "version": {"type": "string", "description": "K3s channel (stable, latest, v1.34) or exact version (v1.34.1+k3s1); default stable"},
     "ssh_user": {"type": "string", "description": "SSH user with passwordless sudo (default ubuntu)"},
     "ssh_key": {"type": "string", "description": "Private key path (default: your ssh config and agent)"},
+    "servers": {"type": "integer", "minimum": 1, "description": "How many of the nodes are control-plane servers: 1, or 3 or 5 for a highly available control plane on embedded etcd (default 1)"},
+    "datastore": {"type": "string", "enum": ["etcd", "sqlite"], "description": "etcd (default): embedded etcd, needed for more servers later and for etcd snapshots. sqlite: one server, less memory"},
+    "registration_address": {"type": "string", "description": "A DNS name or load-balancer address in front of the servers; agents and kubeconfigs use it, and it goes into the certificates (default: the first server)"},
 }
 
 PROVISIONING_TOOLS = [
@@ -1959,7 +1964,7 @@ PROVISIONING_TOOLS = [
     ),
     Tool(
         name="create_cluster",
-        description="Build a cluster over SSH: K3s server on the first node, agents on the rest, wait until Ready, then write an admin kubeconfig and a scoped one (k3s-mcp service account) to the kubeconfig folder. Returns paths and a CA fingerprint, never tokens or kubeconfig contents. Run plan_cluster first.",
+        description="Build a cluster over SSH: K3s servers on the first 'servers' nodes (one, or three or more for high availability on embedded etcd), agents on the rest, wait until Ready, then write an admin kubeconfig and a scoped one (k3s-mcp service account) to the kubeconfig folder, plus a record of the cluster's hosts. Returns paths and a CA fingerprint, never tokens or kubeconfig contents. Run plan_cluster first.",
         input_schema={
             "type": "object",
             "properties": {
@@ -1968,6 +1973,21 @@ PROVISIONING_TOOLS = [
                                     "description": "Namespaces where the scoped identity gets edit (default ['default'])"},
             },
             "required": ["name", "nodes"],
+        },
+    ),
+    Tool(
+        name="destroy_cluster",
+        description="Uninstall K3s from every node of a cluster built by create_cluster, then delete its kubeconfigs and record. Defaults to a dry run that lists the nodes and files; pass dry_run=false to do it. Can't be undone: confirm with the user first. Files are kept if any node fails, so it can be retried.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Cluster name, as in list_clusters"},
+                "dry_run": {"type": "boolean", "description": "Only list what would be removed (default: true)"},
+                "nodes": {"type": "array", "items": {"type": "string"}, "description": "Hosts to uninstall, for a cluster with no record (built elsewhere or before 1.9)"},
+                "ssh_user": {"type": "string", "description": "SSH user (default: the recorded one, or ubuntu)"},
+                "ssh_key": {"type": "string", "description": "Private key path (default: the recorded one)"},
+            },
+            "required": ["name"],
         },
     ),
 ]
@@ -1987,7 +2007,7 @@ READ_TOOLS = READ_ONLY_TOOLS | {
 # Switching clusters changes nothing in any cluster, so read-only mode keeps it
 READ_ONLY_MODE_TOOLS = READ_TOOLS | {"use_cluster"}
 DESTRUCTIVE = DESTRUCTIVE_TOOLS | {"restart_pod", "execute_command", "apply_manifest",
-                                   "delete_resource", "rollout_undo", "create_cluster"}
+                                   "delete_resource", "rollout_undo", "create_cluster", "destroy_cluster"}
 IDEMPOTENT = IDEMPOTENT_TOOLS | {"scale_deployment", "cordon_node", "uncordon_node",
                                  "apply_manifest", "delete_resource", "use_cluster"}
 
@@ -1997,7 +2017,7 @@ for _tool in TOOLS + PROVISIONING_TOOLS:
         read_only_hint=_read,
         destructive_hint=None if _read else _tool.name in DESTRUCTIVE,
         idempotent_hint=None if _read else _tool.name in IDEMPOTENT,
-        open_world_hint=_tool.name in ("list_distributions", "plan_cluster", "create_cluster"),
+        open_world_hint=_tool.name in ("list_distributions", *PROVISIONING_TOOLS_NAMES),
     )
     _tool.output_schema = output_schema(_tool.name)
 
@@ -2012,10 +2032,10 @@ async def list_tools() -> list[Tool]:
 
 # Tools that never touch the active cluster, so they work before one is connected
 NO_CLUSTER_TOOLS = {"list_clusters", "use_cluster", "list_distributions", "cluster_status",
-                    "plan_cluster", "create_cluster"}
+                    *PROVISIONING_TOOLS_NAMES}
 # provision.py is asyncio-native (subprocesses, and its blocking calls already in
 # threads), so its tools stay on the server's event loop
-EVENT_LOOP_TOOLS = {"list_distributions", "cluster_status", "plan_cluster", "create_cluster"}
+EVENT_LOOP_TOOLS = {"list_distributions", "cluster_status", *PROVISIONING_TOOLS_NAMES}
 
 
 def _ns(a: dict) -> str:
@@ -2053,7 +2073,15 @@ async def _build_cluster(name: str, a: dict) -> Any:
             f"{name} is disabled: K3S_PROVISIONING isn't set to true. It runs root commands over SSH "
             "with your key, which no kubeconfig's RBAC can limit, so it's opt-in. Add "
             "K3S_PROVISIONING=true to this server's environment and restart your MCP client.")
-    build = {k: a[k] for k in ("distribution", "version", "ssh_user", "ssh_key") if a.get(k)}
+    if name == "destroy_cluster":
+        result = await provision.destroy_cluster(
+            a["name"], KUBECONFIG_DIR, dry_run=a.get("dry_run", True), nodes=a.get("nodes"),
+            ssh_user=a.get("ssh_user"), ssh_key=a.get("ssh_key"))
+        if not result["dry_run"] and k3s.cluster_name == a["name"]:
+            add_note(f"{a['name']} was the active cluster; use_cluster another one")
+        return result
+    build = {k: a[k] for k in ("distribution", "version", "ssh_user", "ssh_key", "servers", "datastore",
+                               "registration_address") if a.get(k)}
     if name == "plan_cluster":
         return await provision.plan_cluster(a["name"], a["nodes"], KUBECONFIG_DIR, **build)
     return await provision.create_cluster(a["name"], a["nodes"], KUBECONFIG_DIR,
@@ -2094,6 +2122,7 @@ ROUTES: dict[str, Any] = {
     "cluster_status": lambda a: provision.cluster_status(a["name"], KUBECONFIG_DIR),
     "plan_cluster": lambda a: _build_cluster("plan_cluster", a),
     "create_cluster": lambda a: _build_cluster("create_cluster", a),
+    "destroy_cluster": lambda a: _build_cluster("destroy_cluster", a),
     "list_clusters": lambda a: k3s.list_clusters(),
     "use_cluster": lambda a: k3s.use_cluster(name=a["name"]),
     "get_nodes": lambda a: k3s.get_nodes(),
@@ -2192,7 +2221,9 @@ async def _execute(name: str, arguments: Any) -> tuple[list[TextContent], dict |
     except Exception as e:
         # _on_call_tool turns this into a result with isError: true, so clients
         # can tell a failure from a result without parsing the text
-        where = f" on {k3s.cluster_name}" if k3s.multi_cluster() else ""
+        # Name the cluster only for tools that act on the active one
+        where = (f" on {k3s.cluster_name}"
+                 if k3s.multi_cluster() and not k3s.load_error and name not in NO_CLUSTER_TOOLS else "")
         error_msg = f"Error executing {name}{where}: {str(e)}"
         print(error_msg, file=sys.stderr)
         raise Exception(error_msg) from e

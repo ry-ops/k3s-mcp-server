@@ -6,6 +6,12 @@ each one has a [GitHub release](https://github.com/ry-ops/k3s-mcp-server/release
 ## Unreleased
 
 ### Added
+- **Highly available clusters.** `plan_cluster` and `create_cluster` take `servers` (1, 3 or 5; on
+  embedded etcd), `datastore` (`etcd` by default, or `sqlite` for one small server) and
+  `registration_address` (a DNS name or load balancer in front of the servers).
+- **`destroy_cluster`** uninstalls K3s from every node and deletes the cluster's files, as a dry run
+  by default. `create_cluster` now records each cluster's hosts in `<name>.cluster.json`, no secrets.
+- **A provisioning test harness** (`tests/provisioning/`): SSH "machines" in Docker.
 - **Following logs.** `get_logs` takes `follow_seconds` (up to 120) to wait for new lines from one pod,
   with progress as they arrive, and `since_time` to continue from the timestamp the last call's note
   gave. Lines are matched by their nanosecond timestamps, so nothing repeats or goes missing.

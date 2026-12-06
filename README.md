@@ -4,14 +4,14 @@
 
 <p align="center">
   <a href="https://github.com/ry-ops/k3s-mcp-server/releases/latest"><img src="https://img.shields.io/github/v/release/ry-ops/k3s-mcp-server?color=3fd68b" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/tools-74-ffc61c" alt="74 tools">
+  <img src="https://img.shields.io/badge/tools-75-ffc61c" alt="75 tools">
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.10+-3ec7ff" alt="Python 3.10+"></a>
   <a href="https://modelcontextprotocol.io/"><img src="https://img.shields.io/badge/MCP-stdio-b58cff" alt="MCP"></a>
   <a href="https://k3s.io/"><img src="https://img.shields.io/badge/K3s-ff8a1f" alt="K3s"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-8b96ad" alt="MIT"></a>
 </p>
 
-<p align="center"><b>Run your K3s cluster from a conversation.</b> An MCP server that gives Claude, or any MCP client, 74 tools for K3s, built on the official Kubernetes Python client and your kubeconfig.</p>
+<p align="center"><b>Run your K3s cluster from a conversation.</b> An MCP server that gives Claude, or any MCP client, 75 tools for K3s, built on the official Kubernetes Python client and your kubeconfig.</p>
 
 <p align="center">
   <a href="#tools">Tools</a> ·
@@ -39,7 +39,7 @@
 
 ## 🌟 Why this one
 
-- **Reads and writes, 74 tools.** Workloads, networking, storage, RBAC, autoscaling, disruption budgets, quotas, endpoints, logs and any custom resource to look; scale, patch, label, restart, roll out, roll back, drain, taint, exec, apply, diff, delete and run CronJobs to act.
+- **Reads and writes, 75 tools.** Workloads, networking, storage, RBAC, autoscaling, disruption budgets, quotas, endpoints, logs and any custom resource to look; scale, patch, label, restart, roll out, roll back, drain, taint, exec, apply, diff, delete and run CronJobs to act.
 - **Knows K3s.** HelmCharts and HelmChartConfig (customise bundled Traefik), Addons, etcd snapshots, Traefik IngressRoutes, ServiceLB pods behind each LoadBalancer, and system-upgrade-controller Plans each have their own tool.
 - **Checks before it acts.** `can_i` and `whoami` ask the API server what this identity may do, `diff_manifest` shows what an apply would change, `explain` reads the cluster's own schema, and `cluster_health` answers "what's broken?" in one call.
 - **Safe rollouts.** Restart a workload with a rolling update, watch it finish, see each revision's images, and roll a bad deploy back. A rollout stuck on a bad image is reported as failed, not left hanging.
@@ -78,7 +78,7 @@
 | 👀 | `get_resource_usage` | CPU and memory for pods or nodes from metrics-server, nodes as a percent of allocatable |
 | 👀 | `get_cluster_info` | Version, nodes and namespaces at a glance |
 | 🏗️ | `list_distributions` · `cluster_status` | Distributions it can build and their K3s versions; a cluster's nodes and Ready state without switching to it |
-| 🏗️ | `plan_cluster` · `create_cluster` | Check nodes over SSH, then build a K3s cluster and write its admin and scoped kubeconfigs. **Opt-in** with `K3S_PROVISIONING=true` |
+| 🏗️ | `plan_cluster` · `create_cluster` · `destroy_cluster` | Check nodes over SSH, then build a K3s cluster (one server, or three or five for high availability) and write its admin and scoped kubeconfigs; tear one down, dry run first. **Opt-in** with `K3S_PROVISIONING=true` |
 | 🔀 | `list_clusters` · `use_cluster` | The clusters in your kubeconfig folder and which is active; switch to another without a restart. Admin kubeconfigs (`*-admin.yaml`) are never offered. |
 | 👀 | `get_resource` | Any kind, including custom resources (K3s `HelmChart`s, Traefik `IngressRoute`s, cert-manager `Certificate`s): list with Ready status, or one whole object with env values hidden. Secrets are refused. |
 | 👀 | `rollout_status` | Whether a Deployment, StatefulSet or DaemonSet has finished rolling out; can wait for it |
@@ -282,7 +282,8 @@ Use absolute paths, check the config is valid JSON, and quit Claude Desktop comp
 
 Planned, not built yet:
 
-- [ ] **More distributions.** RKE2 and kubeadm for `create_cluster`, then Talos; highly available control planes; a teardown tool.
+- [ ] **More distributions.** RKE2 and kubeadm for `create_cluster`, then Talos.
+- [ ] **Day-2 operations.** Add and remove nodes, etcd snapshots, certificate rotation and upgrades for clusters `create_cluster` built.
 
 ## 🧱 Project layout
 

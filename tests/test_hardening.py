@@ -113,7 +113,7 @@ def test_documented_tool_counts_match(server_module):
     total = len(s.TOOLS)
     with_provisioning = total + len(s.PROVISIONING_TOOLS)
     writes = {t.name for t in s.TOOLS} - s.READ_ONLY_MODE_TOOLS
-    cluster = total - len(s.NO_CLUSTER_TOOLS - {"plan_cluster", "create_cluster"})
+    cluster = total - len(s.NO_CLUSTER_TOOLS & {t.name for t in s.TOOLS})
     looks = cluster - len(writes)
 
     def numbers(path, pattern):
