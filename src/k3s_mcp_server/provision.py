@@ -30,7 +30,7 @@ import yaml
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
 
-from k3s_mcp_server.api import apply_request_timeout
+from k3s_mcp_server.api import apply_request_timeout, report_progress
 
 NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$")
 K3S_CHANNELS_URL = "https://update.k3s.io/v1-release/channels"
@@ -275,6 +275,8 @@ async def create_cluster(name: str, nodes: list[str], kubeconfig_dir: str, distr
                          version: str = "stable", ssh_user: str = "ubuntu", ssh_key: str | None = None,
                          edit_namespaces: list[str] | None = None) -> dict[str, Any]:
     """Build the cluster, then write its admin and scoped kubeconfigs. Returns paths, never secrets."""
+    steps = 6
+    report_progress(0, steps, f"Checking {len(nodes)} node(s) over SSH")
     plan = await plan_cluster(name, nodes, kubeconfig_dir, distribution, version, ssh_user, ssh_key)
     if not plan["ready"]:
         raise Exception("plan_cluster found blockers: " + "; ".join(plan["blockers"]))
@@ -290,6 +292,7 @@ async def create_cluster(name: str, nodes: list[str], kubeconfig_dir: str, distr
 
     server = SSH(server_ip, ssh_user, ssh_key)
     server_cfg = yaml.safe_dump({"token": token, "write-kubeconfig-mode": "0600", "tls-san": [server_ip]})
+    report_progress(1, steps, f"Installing the K3s server on {server_ip}")
     await server.check(write_config, "writing the server config", stdin=server_cfg.encode())
     await server.check(install + "server", "installing the K3s server", timeout=900)
     await server.check("sudo timeout 180 sh -c 'until [ -s /etc/rancher/k3s/k3s.yaml ]; do sleep 2; done'",
@@ -302,6 +305,8 @@ async def create_cluster(name: str, nodes: list[str], kubeconfig_dir: str, distr
         await node.check(write_config, "writing the agent config", stdin=agent_cfg)
         await node.check(install + "agent", "installing the K3s agent", timeout=900)
 
+    if agents:
+        report_progress(2, steps, f"Joining {len(agents)} agent(s)")
     await asyncio.gather(*(join(h) for h in agents))
 
     # Admin kubeconfig: read over SSH, point it at the node, write it to disk only
@@ -316,7 +321,9 @@ async def create_cluster(name: str, nodes: list[str], kubeconfig_dir: str, distr
     _write_private(paths["admin_kubeconfig"], admin)
 
     api = apply_request_timeout(config.new_client_from_config_dict(admin))
+    report_progress(3, steps, f"Waiting for {len(nodes)} node(s) to be Ready")
     ready_nodes = await _wait_ready(api, expected=len(nodes))
+    report_progress(4, steps, "Creating the k3s-mcp service account and its RBAC")
 
     # The MCP's own identity, as in deploy/rbac.yaml
     from kubernetes.dynamic import DynamicClient
@@ -326,6 +333,7 @@ async def create_cluster(name: str, nodes: list[str], kubeconfig_dir: str, distr
         await asyncio.to_thread(res.server_side_apply, body=obj, name=obj["metadata"]["name"],
                                 namespace=obj["metadata"].get("namespace"), field_manager="k3s-mcp-server")
 
+    report_progress(5, steps, "Writing the kubeconfigs")
     core = client.CoreV1Api(api)
     sa_token = None
     for _ in range(30):

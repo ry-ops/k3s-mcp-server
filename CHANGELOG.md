@@ -5,6 +5,11 @@ each one has a [GitHub release](https://github.com/ry-ops/k3s-mcp-server/release
 
 ## Unreleased
 
+### Added
+- **Progress notifications** for long calls, when the client asks for them: `rollout_status` with
+  `wait_seconds`, `wait_for`, `drain_node` (pods evicted, then pods still terminating) and
+  `create_cluster` (each of its six steps).
+
 ### Changed
 - Tool calls are routed through a table (`ROUTES`) instead of a 40-branch `if/elif` chain; a test
   requires exactly one route per tool. No change in behaviour.

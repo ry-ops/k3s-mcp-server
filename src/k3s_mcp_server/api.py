@@ -50,6 +50,25 @@ def add_note(message: str) -> None:
         notes.append(message)
 
 
+# Where report_progress sends updates for the current call (set per tools/call)
+_PROGRESS: ContextVar[Any] = ContextVar("k3s_mcp_progress", default=None)
+
+
+def report_progress(progress: float, total: float | None = None, message: str | None = None) -> None:
+    """
+    Tell the client how a long call is going. Safe from any thread; does nothing
+    when the client didn't ask for progress or outside a tool call.
+    """
+    send = _PROGRESS.get()
+    if send is not None:
+        send(progress, total, message)
+
+
+def set_progress(send) -> None:
+    """Route report_progress for the current call to send(progress, total, message)."""
+    _PROGRESS.set(send)
+
+
 def collect_notes() -> list:
     """Start collecting notes for the current call; returns the list they land in."""
     notes: list = []
@@ -458,6 +477,9 @@ class ApiCoverageMixin:
                     else:
                         raise Exception(f"Eviction of {ref} failed: {self._api_error_message(e)}; "
                                         f"node {name} stays cordoned") from None
+            report_progress(len(evicted), len(to_evict),
+                            f"Evicted {len(evicted)} of {len(to_evict)} pods from {name}"
+                            + (f"; {len(blocked)} blocked by a PodDisruptionBudget" if blocked else ""))
             if not pending or loop.time() >= deadline:
                 break
             await asyncio.sleep(5)
@@ -472,6 +494,8 @@ class ApiCoverageMixin:
                            if p.metadata.uid in evicted_uids & left]
             if not terminating or loop.time() >= deadline:
                 break
+            report_progress(len(evicted), len(to_evict),
+                            f"Waiting for {len(terminating)} evicted pods to terminate")
             await asyncio.sleep(2)
 
         done = not pending and not terminating
@@ -744,6 +768,8 @@ class ApiCoverageMixin:
                 met = bool(c) and c.get("status", "").lower() == want.lower()
             if met or loop.time() >= deadline:
                 break
+            report_progress(round(loop.time() - start), deadline - start,
+                            f"Waiting for {condition} on {resource.kind} {name}: now {current}")
             await asyncio.sleep(2)
         return {"kind": resource.kind, "name": name, "namespace": ns, "condition": condition,
                 "met": met, "waited_seconds": round(loop.time() - start), "current": current}
