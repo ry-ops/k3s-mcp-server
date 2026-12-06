@@ -264,7 +264,6 @@ Planned, not built yet:
 
 - [ ] **More distributions.** RKE2 and kubeadm for `create_cluster`, then Talos; highly available control planes; a teardown tool.
 - [ ] **Follow logs.** Stream new lines from a pod instead of returning the last *N*.
-- [ ] **Structured output.** Return `structuredContent` with an output schema alongside the JSON text. (The move to MCP SDK 2.x is done.)
 
 ## 🧱 Project layout
 
@@ -273,6 +272,7 @@ src/k3s_mcp_server/server.py      the server: K3sClient, the core tools, the rou
 src/k3s_mcp_server/api.py         permissions, drain, patch, diffs, discovery, health, summaries and K3s kinds
 tests/                            unit tests, and an integration smoke test for a real cluster
 src/k3s_mcp_server/provision.py   cluster building over SSH: plan_cluster, create_cluster
+src/k3s_mcp_server/schemas.py     output schemas for structured results
 docs/                             QUICKSTART, CLIENTS, PROVISIONING and ARCHITECTURE guides, and the animations on this page
 scripts/                          setup.sh and test-connection.sh
 deploy/rbac.yaml                  a least-privilege service account for the server

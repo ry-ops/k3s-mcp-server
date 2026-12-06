@@ -35,11 +35,29 @@ async def test_tool_failures_are_tool_errors_not_protocol_errors(server):
     assert result.content[0].text.startswith("Error executing use_cluster")
 
 
-async def test_successful_call_returns_text(server, monkeypatch):
+async def test_successful_call_returns_text_and_structured_data(server):
     async with Client(server.app) as client:
         result = await client.call_tool("list_clusters", {})
     assert not result.is_error
     assert '"clusters"' in result.content[0].text
+    assert "clusters" in result.structured_content
+
+
+async def test_output_schemas(server):
+    async with Client(server.app) as client:
+        tools = {t.name: t for t in (await client.list_tools()).tools}
+    assert tools["get_logs"].output_schema is None
+    assert tools["execute_command"].output_schema is None
+    pods = tools["get_pods"].output_schema
+    assert pods["required"] == ["items"] and "status" in pods["properties"]["items"]["items"]["properties"]
+    assert tools["get_quotas"].output_schema["type"] == "object"
+
+
+def test_structured_wraps_lists_and_adds_notes():
+    from k3s_mcp_server.schemas import structured
+    assert structured([{"a": 1}], []) == {"items": [{"a": 1}]}
+    assert structured({"a": 1}, ["cut"]) == {"a": 1, "notes": ["cut"]}
+    assert structured("odd", []) == {"text": "odd"}
 
 
 async def test_instructions_reach_the_client(server):

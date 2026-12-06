@@ -5,6 +5,12 @@ each one has a [GitHub release](https://github.com/ry-ops/k3s-mcp-server/release
 
 ## Unreleased
 
+### Added
+- **Structured output.** Every tool that returns JSON also returns it as `structuredContent`, and
+  declares an `outputSchema`. A list comes as `{"items": [...]}` and notes as `notes`.
+  `get_pods`, `get_deployments`, `get_nodes` and `get_events` have exact schemas; the others
+  declare an object. `get_logs` and `execute_command` stay plain text. The JSON text is unchanged.
+
 ### Changed
 - **MCP Python SDK 2.x.** The server now needs `mcp>=2.3.0,<3` (was `<2`). It still uses the
   lowlevel `Server`, now with `on_list_tools` and `on_call_tool` handlers. Tool failures still
