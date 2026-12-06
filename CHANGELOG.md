@@ -11,6 +11,9 @@ each one has a [GitHub release](https://github.com/ry-ops/k3s-mcp-server/release
   `registration_address` (a DNS name or load balancer in front of the servers).
 - **`destroy_cluster`** uninstalls K3s from every node and deletes the cluster's files, as a dry run
   by default. `create_cluster` now records each cluster's hosts in `<name>.cluster.json`, no secrets.
+- **`add_node` and `remove_node`** for clusters `create_cluster` built. Adding installs the version the
+  cluster runs; removing drains, deletes the Node (K3s drops a server's etcd member) and uninstalls,
+  as a dry run by default, and refuses the only server or the one the kubeconfigs point at.
 - **A provisioning test harness** (`tests/provisioning/`): SSH "machines" in Docker.
 - **Following logs.** `get_logs` takes `follow_seconds` (up to 120) to wait for new lines from one pod,
   with progress as they arrive, and `since_time` to continue from the timestamp the last call's note

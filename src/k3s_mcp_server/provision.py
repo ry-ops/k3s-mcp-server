@@ -130,6 +130,31 @@ PROBE = ("echo arch=$(uname -m); echo cpus=$(nproc); "
          "echo internet=$(curl -sfI -m 8 https://get.k3s.io >/dev/null && echo yes || echo no)")
 
 
+async def _probe(host: str, role: str, ssh_user: str, ssh_key: str | None) -> dict[str, Any]:
+    """Check one machine over SSH: reachable, sudo, curl, internet, no K3s yet, size."""
+    entry: dict[str, Any] = {"host": host, "role": role, "blockers": [], "warnings": []}
+    rc, out, err = await SSH(host, ssh_user, ssh_key).run(PROBE, timeout=60)
+    if rc != 0:
+        entry["blockers"].append(f"SSH as {ssh_user} failed: {err.strip().splitlines()[-1] if err.strip() else f'exit {rc}'}")
+        return entry
+    facts = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    entry.update({k: facts.get(k) for k in ("hostname", "os", "arch", "cpus", "mem_mb")})
+    need = DISTRIBUTIONS[0]["min_server" if role == "server" else "min_agent"]
+    if facts.get("sudo") != "yes":
+        entry["blockers"].append(f"{ssh_user} can't run sudo without a password")
+    if facts.get("k3s") == "yes":
+        entry["blockers"].append("K3s is already installed here")
+    if facts.get("curl") != "yes":
+        entry["blockers"].append("curl is missing; the K3s installer needs it")
+    if facts.get("internet") != "yes":
+        entry["blockers"].append("Can't reach https://get.k3s.io to download K3s")
+    if int(facts.get("cpus") or 0) < need["cpus"]:
+        entry["warnings"].append(f"{facts.get('cpus')} CPUs; K3s recommends {need['cpus']} for a {role}")
+    if int(facts.get("mem_mb") or 0) < need["memory_mb"]:
+        entry["warnings"].append(f"{facts.get('mem_mb')} MB RAM; K3s recommends {need['memory_mb']} for a {role}")
+    return entry
+
+
 def _validate(name: str, distribution: str, hosts: list[str], kubeconfig_dir: str) -> None:
     if not NAME_RE.fullmatch(name or ""):
         raise ValueError("name must be 1-40 lowercase letters, digits or '-', not starting or ending with '-'")
@@ -195,33 +220,9 @@ async def plan_cluster(name: str, nodes: list[str], kubeconfig_dir: str, distrib
     _validate(name, distribution, nodes, kubeconfig_dir)
     _topology(nodes, servers, datastore, registration_address)
     _install_env(version)
-    minimum = DISTRIBUTIONS[0]
 
-    async def probe(i: int, host: str) -> dict[str, Any]:
-        role = "server" if i < servers else "agent"
-        entry: dict[str, Any] = {"host": host, "role": role, "blockers": [], "warnings": []}
-        rc, out, err = await SSH(host, ssh_user, ssh_key).run(PROBE, timeout=60)
-        if rc != 0:
-            entry["blockers"].append(f"SSH as {ssh_user} failed: {err.strip().splitlines()[-1] if err.strip() else f'exit {rc}'}")
-            return entry
-        facts = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
-        entry.update({k: facts.get(k) for k in ("hostname", "os", "arch", "cpus", "mem_mb")})
-        need = minimum["min_server" if role == "server" else "min_agent"]
-        if facts.get("sudo") != "yes":
-            entry["blockers"].append(f"{ssh_user} can't run sudo without a password")
-        if facts.get("k3s") == "yes":
-            entry["blockers"].append("K3s is already installed here")
-        if facts.get("curl") != "yes":
-            entry["blockers"].append("curl is missing; the K3s installer needs it")
-        if facts.get("internet") != "yes":
-            entry["blockers"].append("Can't reach https://get.k3s.io to download K3s")
-        if int(facts.get("cpus") or 0) < need["cpus"]:
-            entry["warnings"].append(f"{facts.get('cpus')} CPUs; K3s recommends {need['cpus']} for a {role}")
-        if int(facts.get("mem_mb") or 0) < need["memory_mb"]:
-            entry["warnings"].append(f"{facts.get('mem_mb')} MB RAM; K3s recommends {need['memory_mb']} for a {role}")
-        return entry
-
-    checks = await asyncio.gather(*(probe(i, h) for i, h in enumerate(nodes)))
+    checks = await asyncio.gather(*(_probe(h, "server" if i < servers else "agent", ssh_user, ssh_key)
+                                    for i, h in enumerate(nodes)))
     hostnames = [c.get("hostname") for c in checks if c.get("hostname")]
     dupes = sorted({h for h in hostnames if hostnames.count(h) > 1})
     blockers = [f"{c['host']}: {b}" for c in checks for b in c["blockers"]]
@@ -484,6 +485,187 @@ async def cluster_status(name: str, kubeconfig_dir: str) -> dict[str, Any]:
         out["built_by_create_cluster"] = {k: meta.get(k) for k in (
             "servers", "agents", "datastore", "registration_address", "ssh_user", "created")}
     return out
+
+
+# Day 2: nodes -----------------------------------------------------------------
+
+def _existing(name: str, kubeconfig_dir: str, what: str) -> tuple[dict, dict, Any]:
+    """A cluster's record, paths and an admin API client, for tools that change it."""
+    meta = load_metadata(kubeconfig_dir, name)
+    paths = _paths(kubeconfig_dir, name)
+    if not meta:
+        raise Exception(f"{what} works on clusters create_cluster built, which have a record at "
+                        f"{paths['metadata']}; {name!r} has none")
+    if not os.path.exists(paths["admin_kubeconfig"]):
+        raise Exception(f"{what} needs the admin kubeconfig {paths['admin_kubeconfig']}, which is missing")
+    api = apply_request_timeout(config.new_client_from_config(config_file=paths["admin_kubeconfig"]))
+    return meta, paths, api
+
+
+def _endpoint(meta: dict) -> str:
+    """Where agents and kubeconfigs reach the API server."""
+    return meta.get("registration_address") or meta["servers"][0]
+
+
+async def _server_token(meta: dict) -> tuple[str, str]:
+    """The cluster's join token, read from the first server that answers; never returned to callers."""
+    for host in meta["servers"]:
+        rc, out, _ = await SSH(host, meta["ssh_user"], meta.get("ssh_key")).run(
+            "sudo cat /var/lib/rancher/k3s/server/token", timeout=60)
+        if rc == 0 and out.strip():
+            return out.strip(), host
+    raise Exception("Couldn't read the join token from any server over SSH")
+
+
+async def _node_by_host(api, host: str, hostname: str | None = None):
+    """The Node whose InternalIP is host (or whose name is hostname), or None."""
+    for n in (await asyncio.to_thread(client.CoreV1Api(api).list_node)).items:
+        ips = {a.address for a in n.status.addresses or [] if a.type in ("InternalIP", "Hostname")}
+        if host in ips or n.metadata.name in (host, hostname):
+            return n
+    return None
+
+
+async def _resolves_to(address: str, host: str) -> bool:
+    """Whether address is host, or a name that resolves to it (from this machine)."""
+    if address == host:
+        return True
+    loop = asyncio.get_running_loop()
+    try:
+        a = {i[4][0] for i in await loop.getaddrinfo(address, 6443)}
+        b = {i[4][0] for i in await loop.getaddrinfo(host, 22)}
+    except OSError:
+        return False
+    return bool(a & b)
+
+
+def _quorum_warning(servers: int) -> str | None:
+    if servers > 1 and servers % 2 == 0:
+        return (f"{servers} servers tolerate {(servers - 1) // 2} failure(s), no more than {servers - 1} "
+                "would; use an odd number")
+    return None
+
+
+async def add_node(name: str, host: str, kubeconfig_dir: str, role: str = "agent",
+                   dry_run: bool = False) -> dict[str, Any]:
+    """Join a machine to a cluster create_cluster built, as an agent or a server."""
+    if role not in ("agent", "server"):
+        raise ValueError("role must be agent or server")
+    meta, paths, api = _existing(name, kubeconfig_dir, "add_node")
+    if host in meta["servers"] + meta["agents"]:
+        raise ValueError(f"{host} is already part of {name}")
+    if role == "server" and meta.get("datastore") != "etcd":
+        raise ValueError(f"{name} runs on sqlite, which has one server; only agents can be added")
+    version = (await asyncio.to_thread(client.VersionApi(api).get_code)).git_version
+    check = await _probe(host, role, meta["ssh_user"], meta.get("ssh_key"))
+    existing = await _node_by_host(api, host, check.get("hostname"))
+    if existing is not None:
+        check["blockers"].append(f"The cluster already has a node named {existing.metadata.name} at this "
+                                 "address or hostname")
+    servers_after = len(meta["servers"]) + (role == "server")
+    warning = _quorum_warning(servers_after) if role == "server" else None
+    join = f"https://{meta['servers'][0] if role == 'server' else _endpoint(meta)}:6443"
+    plan = {"name": name, "host": host, "role": role, "version": version, "join": join,
+            "blockers": check["blockers"], "warnings": check["warnings"] + ([warning] if warning else []),
+            "hostname": check.get("hostname")}
+    if dry_run:
+        return {**plan, "dry_run": True,
+                "steps": ["Read the join token from a server over SSH (never returned)",
+                          f"Install K3s {version} as {role} on {host}, joining {join}",
+                          "Wait until the node is Ready", f"Add {host} to {paths['metadata']}"]}
+    if check["blockers"]:
+        raise Exception(f"{host} isn't ready: " + "; ".join(check["blockers"]))
+
+    token, token_from = await _server_token(meta)
+    node = SSH(host, meta["ssh_user"], meta.get("ssh_key"))
+    if role == "server":
+        cfg = {"token": token, "server": f"https://{token_from}:6443", "write-kubeconfig-mode": "0600",
+               "tls-san": [*meta["servers"], host,
+                           *([meta["registration_address"]] if meta.get("registration_address") else [])]}
+    else:
+        cfg = {"token": token, "server": f"https://{_endpoint(meta)}:6443"}
+    report_progress(1, 3, f"Installing K3s {version} as {role} on {host}")
+    await node.check("sudo install -D -m 600 /dev/stdin /etc/rancher/k3s/config.yaml",
+                     f"writing the {role} config", stdin=yaml.safe_dump(cfg).encode())
+    await node.check(f"curl -sfL https://get.k3s.io | sudo env {_install_env(version)} sh -s - {role}",
+                     f"installing the K3s {role}", timeout=900)
+
+    report_progress(2, 3, f"Waiting for {host} to be Ready")
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 300
+    while True:
+        n = await _node_by_host(api, host, check.get("hostname"))
+        ready = n is not None and any(c.type == "Ready" and c.status == "True" for c in n.status.conditions or [])
+        if ready:
+            break
+        if loop.time() > deadline:
+            raise Exception(f"{host} installed K3s but isn't Ready after 300s; check it with cluster_status")
+        await asyncio.sleep(5)
+    meta["servers" if role == "server" else "agents"].append(host)
+    _write_metadata(paths["metadata"], meta)
+    return {**plan, "dry_run": False, "node": n.metadata.name, "servers": len(meta["servers"]),
+            "agents": len(meta["agents"]), "status": "Joined"}
+
+
+async def remove_node(name: str, host: str, kubeconfig_dir: str, drain, dry_run: bool = True,
+                      force: bool = False) -> dict[str, Any]:
+    """
+    Take a node out of a cluster create_cluster built: drain it, delete the Node
+    (K3s then removes a server's etcd member), uninstall K3s and update the record.
+
+    drain(api_client, node_name, force) runs the drain_node tool's logic and returns
+    its result. A drain that doesn't finish stops here, with the node cordoned and
+    nothing uninstalled.
+    """
+    meta, paths, api = _existing(name, kubeconfig_dir, "remove_node")
+    if host in meta["servers"]:
+        role = "server"
+    elif host in meta["agents"]:
+        role = "agent"
+    else:
+        raise ValueError(f"{host} isn't in {name}'s record; cluster_status lists its nodes")
+    if role == "server" and len(meta["servers"]) == 1:
+        raise ValueError(f"{host} is {name}'s only server; use destroy_cluster to remove the whole cluster")
+    if role == "server" and await _resolves_to(_endpoint(meta), host):
+        raise ValueError(f"The kubeconfigs and agents reach {name} through {host}, so removing it would cut "
+                         "them off. Give the cluster a registration_address in front of its servers first")
+    node = await _node_by_host(api, host)
+    warning = _quorum_warning(len(meta["servers"]) - 1) if role == "server" else None
+    steps = ([f"Drain {node.metadata.name} (evicting pods, emptyDir data included)",
+              f"Delete the Node {node.metadata.name}" + (" (K3s then removes its etcd member)" if role == "server" else "")]
+             if node is not None else [f"No Node for {host} in the cluster; skip the drain"])
+    steps += [f"Run k3s-{'agent-' if role == 'agent' else ''}uninstall.sh on {host}",
+              f"Remove {host} from {paths['metadata']}"]
+    if dry_run:
+        return {"name": name, "host": host, "role": role, "dry_run": True, "steps": steps,
+                "warnings": [warning] if warning else [],
+                "next": "Nothing changed. Call remove_node again with dry_run=false to do it."}
+
+    drained = None
+    if node is not None:
+        report_progress(0, 3, f"Draining {node.metadata.name}")
+        drained = await drain(api, node.metadata.name, force)
+        if drained.get("status") != "Drained":
+            return {"name": name, "host": host, "role": role, "dry_run": False, "drain": drained,
+                    "status": "Stopped: the drain didn't finish, so the node is cordoned and nothing "
+                              "was uninstalled. Resolve the blockers and run remove_node again."}
+        report_progress(1, 3, f"Deleting the Node {node.metadata.name}")
+        await asyncio.to_thread(client.CoreV1Api(api).delete_node, node.metadata.name)
+    report_progress(2, 3, f"Uninstalling K3s from {host}")
+    rc, out, err = await SSH(host, meta["ssh_user"], meta.get("ssh_key")).run(_UNINSTALL, timeout=600)
+    uninstalled = rc == 0 and "uninstalled=" in out
+    meta["servers" if role == "server" else "agents"].remove(host)
+    _write_metadata(paths["metadata"], meta)
+    return {
+        "name": name, "host": host, "role": role, "dry_run": False,
+        "node": node.metadata.name if node is not None else None,
+        "evicted": len((drained or {}).get("evicted", [])),
+        "uninstalled": uninstalled,
+        "warnings": ([warning] if warning else []) + ([] if uninstalled else [
+            f"K3s couldn't be uninstalled from {host} ({err.strip().splitlines()[-1] if err.strip() else f'exit {rc}'}); "
+            "it's out of the cluster, so remove it by hand or delete the machine"]),
+        "servers": len(meta["servers"]), "agents": len(meta["agents"]), "status": "Removed",
+    }
 
 
 # Destroy ---------------------------------------------------------------------

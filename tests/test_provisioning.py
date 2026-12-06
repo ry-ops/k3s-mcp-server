@@ -79,3 +79,64 @@ async def test_destroy_keeps_files_when_a_node_fails(tmp_path, monkeypatch):
     out = await provision.destroy_cluster("lab", str(tmp_path), dry_run=False)
     assert out["deleted_files"] == [] and "failed" in out["status"]
     assert (tmp_path / "lab.cluster.json").exists()
+
+
+# add_node / remove_node guard rails ---------------------------------------------
+
+KUBECONFIG = """apiVersion: v1
+kind: Config
+clusters: [{name: c, cluster: {server: "https://10.0.0.1:6443"}}]
+users: [{name: u, user: {token: t}}]
+contexts: [{name: c, context: {cluster: c, user: u}}]
+current-context: c
+"""
+
+
+def _cluster(tmp_path, **meta):
+    record = {"servers": ["10.0.0.1"], "agents": ["10.0.0.2"], "ssh_user": "ubuntu", "ssh_key": None,
+              "datastore": "etcd", "registration_address": None, **meta}
+    (tmp_path / "lab.cluster.json").write_text(json.dumps(record))
+    (tmp_path / "lab-admin.yaml").write_text(KUBECONFIG)
+    return str(tmp_path)
+
+
+async def _no_drain(*a):
+    raise AssertionError("must not drain")
+
+
+async def test_add_node_guards(tmp_path):
+    d = _cluster(tmp_path)
+    with pytest.raises(ValueError, match="already part"):
+        await provision.add_node("lab", "10.0.0.2", d)
+    with pytest.raises(ValueError, match="role must be"):
+        await provision.add_node("lab", "10.0.0.9", d, role="master")
+    d = _cluster(tmp_path, datastore="sqlite")
+    with pytest.raises(ValueError, match="only agents can be added"):
+        await provision.add_node("lab", "10.0.0.9", d, role="server")
+
+
+async def test_day2_needs_a_record(tmp_path):
+    with pytest.raises(Exception, match="has none"):
+        await provision.add_node("lab", "10.0.0.9", str(tmp_path))
+
+
+async def test_remove_node_guards(tmp_path):
+    d = _cluster(tmp_path)
+    with pytest.raises(ValueError, match="only server"):
+        await provision.remove_node("lab", "10.0.0.1", d, drain=_no_drain, dry_run=False)
+    with pytest.raises(ValueError, match="isn't in"):
+        await provision.remove_node("lab", "10.0.0.9", d, drain=_no_drain)
+    d = _cluster(tmp_path, servers=["10.0.0.1", "10.0.0.3", "10.0.0.4"])
+    with pytest.raises(ValueError, match="cut them off"):
+        await provision.remove_node("lab", "10.0.0.1", d, drain=_no_drain, dry_run=False)
+    # A registration address that resolves to the server counts too
+    d = _cluster(tmp_path, servers=["127.0.0.1", "10.0.0.3", "10.0.0.4"], registration_address="localhost")
+    with pytest.raises(ValueError, match="cut them off"):
+        await provision.remove_node("lab", "127.0.0.1", d, drain=_no_drain, dry_run=False)
+
+
+def test_quorum_warning():
+    assert provision._quorum_warning(1) is None
+    assert provision._quorum_warning(3) is None
+    assert "tolerate 0" in provision._quorum_warning(2)
+    assert "tolerate 1" in provision._quorum_warning(4)
