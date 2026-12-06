@@ -74,7 +74,7 @@ Start a new session so the tools load.
 
 ## 6. Try it
 
-Each of these maps onto one or two of the 34 tools:
+Each of these maps onto one or two of the 72 tools:
 
 | Ask | Tool |
 |---|---|
@@ -98,6 +98,14 @@ Each of these maps onto one or two of the 34 tools:
 | *"Delete the old `report` CronJob."* | `delete_resource` |
 | *"Restart `web` and tell me when it's done."* | `rollout_restart`, then `rollout_status` with `wait_seconds` |
 | *"That deploy broke things; roll it back."* | `rollout_history`, then `rollout_undo` |
+| *"Is anything broken in the cluster?"* | `cluster_health` |
+| *"Am I allowed to delete pods in `prod`?"* | `can_i` |
+| *"What would this YAML change?"* | `diff_manifest` |
+| *"Why does the `api` service have no endpoints?"* | `get_endpoints` with `service` |
+| *"Drain node-2 for maintenance."* | `get_pdbs`, then `drain_node` with `dry_run`, then for real |
+| *"Run the backup CronJob now."* | `trigger_cronjob` |
+| *"Turn on Traefik's access log."* | `get_helm_charts`, then `set_helm_chart_values` |
+| *"Show logs from every `web` pod."* | `get_logs` with `workload: deployment/web` |
 | *"Which Helm charts did K3s install?"* | `get_resource` with kind `HelmChart` (needs read access to that CRD) |
 
 Writes outside the namespaces you gave `edit` come back as `403 Forbidden`. That's the RBAC from step 3 doing its job.
@@ -116,7 +124,7 @@ Writes outside the namespaces you gave `edit` come back as `403 Forbidden`. That
 - [ ] `deploy/rbac.yaml` applied, with `edit` only where you want writes
 - [ ] `~/.kube/k3s-mcp.yaml` written, mode `600`
 - [ ] `bash scripts/test-connection.sh` passes with that kubeconfig
-- [ ] Your client shows `k3s` as connected and lists 34 tools (36 with `K3S_PROVISIONING=true`)
+- [ ] Your client shows `k3s` as connected and lists 72 tools (74 with `K3S_PROVISIONING=true`)
 - [ ] A read works, and a write outside your `edit` namespaces returns `403`
 
 Stuck? See [CLIENTS.md → Troubleshooting](CLIENTS.md#troubleshooting).

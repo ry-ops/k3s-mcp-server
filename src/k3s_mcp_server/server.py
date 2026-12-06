@@ -14,35 +14,42 @@ Configuration via environment variables:
     K3S_DEFAULT_NAMESPACE: Default namespace for operations (default: default)
     K3S_DEBUG: Enable debug logging (default: false)
     K3S_PROVISIONING: Enable plan_cluster and create_cluster, which run commands over SSH (default: false)
+    K3S_READ_ONLY: Offer only the tools that read, never the ones that change the cluster (default: false)
 
 Author: ry-ops
 License: MIT
-Version: 1.6.1
+Version: 1.7.0
 """
 
-import os
-import sys
-import json
-import yaml
-from typing import Any, Optional, Dict, List
-from pathlib import Path
-import re
 import asyncio
+import json
+import os
+import re
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
+import mcp.server.stdio
+import yaml
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
-from kubernetes.stream import stream
-from kubernetes.utils import parse_quantity
 from kubernetes.dynamic import DynamicClient
 from kubernetes.dynamic.exceptions import NotFoundError, ResourceNotFoundError
-
+from kubernetes.stream import stream
+from kubernetes.utils import parse_quantity
 from mcp.server import Server
-from mcp.types import Tool, TextContent
-import mcp.server.stdio
+from mcp.types import TextContent, Tool, ToolAnnotations
 
 from k3s_mcp_server import __version__, provision
-
+from k3s_mcp_server.api import (
+    API_HANDLERS,
+    API_TOOLS,
+    DESTRUCTIVE_TOOLS,
+    IDEMPOTENT_TOOLS,
+    READ_ONLY_TOOLS,
+    ApiCoverageMixin,
+)
 
 # Configuration
 KUBECONFIG = os.getenv("KUBECONFIG", str(Path.home() / ".kube" / "config"))
@@ -53,6 +60,8 @@ DEBUG = os.getenv("K3S_DEBUG", "false").lower() == "true"
 # Building clusters runs root commands over SSH with the user's key, outside any
 # kubeconfig's RBAC, so those tools are opt-in
 PROVISIONING = os.getenv("K3S_PROVISIONING", "false").lower() == "true"
+# Hide and refuse every tool that changes the cluster
+READ_ONLY = os.getenv("K3S_READ_ONLY", "false").lower() == "true"
 
 # Field manager name recorded on objects changed by server-side apply
 FIELD_MANAGER = "k3s-mcp-server"
@@ -61,7 +70,7 @@ FIELD_MANAGER = "k3s-mcp-server"
 _ROLE_LABEL_RE = re.compile(r'^node-role\.kubernetes\.io/(.+)$')
 
 
-class K3sClient:
+class K3sClient(ApiCoverageMixin):
     """
     Client for interacting with Kubernetes (K3s) cluster.
 
@@ -110,10 +119,10 @@ class K3sClient:
         return os.path.splitext(os.path.basename(KUBECONFIG))[0] or "startup"
 
     @staticmethod
-    def _folder_clusters() -> Dict[str, str]:
+    def _folder_clusters() -> dict[str, str]:
         """Kubeconfigs in K3S_KUBECONFIG_DIR, by name. Admin kubeconfigs are skipped
         so switching clusters can never swap a scoped identity for an admin one."""
-        found: Dict[str, str] = {}
+        found: dict[str, str] = {}
         if not os.path.isdir(KUBECONFIG_DIR):
             return found
         for entry in sorted(os.listdir(KUBECONFIG_DIR)):
@@ -122,7 +131,7 @@ class K3sClient:
                 found[name] = os.path.join(KUBECONFIG_DIR, entry)
         return found
 
-    def _all_clusters(self) -> Dict[str, str]:
+    def _all_clusters(self) -> dict[str, str]:
         """The folder's clusters plus the startup KUBECONFIG, by name."""
         clusters = self._folder_clusters()
         startup = os.path.realpath(KUBECONFIG)
@@ -136,7 +145,7 @@ class K3sClient:
         return len(self._all_clusters()) > 1
 
     @staticmethod
-    def _describe_kubeconfig(path: str) -> Dict[str, Any]:
+    def _describe_kubeconfig(path: str) -> dict[str, Any]:
         """Server and namespace of a kubeconfig's current context. No credentials."""
         try:
             with open(path) as f:
@@ -146,7 +155,7 @@ class K3sClient:
                         if c.get("name") == current), {})
             cluster = next((c.get("cluster", {}) for c in kc.get("clusters") or []
                             if c.get("name") == ctx.get("cluster")), {})
-            info: Dict[str, Any] = {"server": cluster.get("server"),
+            info: dict[str, Any] = {"server": cluster.get("server"),
                                     "namespace": ctx.get("namespace")}
         except (OSError, yaml.YAMLError) as e:
             return {"error": f"Can't read kubeconfig: {e}"}
@@ -154,7 +163,7 @@ class K3sClient:
             info["warning"] = "File is readable by other users; chmod 600 it"
         return info
 
-    async def list_clusters(self) -> Dict[str, Any]:
+    async def list_clusters(self) -> dict[str, Any]:
         """List the clusters use_cluster can switch to, and which one is active."""
         active = os.path.realpath(self.kubeconfig_path)
         startup = os.path.realpath(KUBECONFIG)
@@ -172,7 +181,7 @@ class K3sClient:
             ],
         }
 
-    async def use_cluster(self, name: str) -> Dict[str, Any]:
+    async def use_cluster(self, name: str) -> dict[str, Any]:
         """
         Switch every later call to another cluster, without a restart.
 
@@ -187,7 +196,7 @@ class K3sClient:
             api_client = config.new_client_from_config(config_file=path)
             version = client.VersionApi(api_client).get_code()
         except Exception as e:
-            raise Exception(f"Couldn't connect to {name}, so {self.cluster_name} stays active: {e}")
+            raise Exception(f"Couldn't connect to {name}, so {self.cluster_name} stays active: {e}") from e
 
         previous = self.cluster_name
         self._connect(api_client)
@@ -201,12 +210,14 @@ class K3sClient:
             "status": f"Switched from {previous} to {name}; later calls go to {name}",
         }
 
-    def _format_pod_info(self, pod) -> Dict[str, Any]:
+    def _format_pod_info(self, pod) -> dict[str, Any]:
         """Format pod information for display."""
         return {
             "name": pod.metadata.name,
             "namespace": pod.metadata.namespace,
-            "status": pod.status.phase,
+            "status": self._pod_status(pod),
+            "phase": pod.status.phase,
+            "restarts": sum(cs.restart_count for cs in pod.status.container_statuses or []),
             "node": pod.spec.node_name,
             "pod_ip": pod.status.pod_ip,
             "host_ip": pod.status.host_ip,
@@ -223,7 +234,7 @@ class K3sClient:
             "labels": pod.metadata.labels or {},
         }
 
-    def _format_deployment_info(self, deployment) -> Dict[str, Any]:
+    def _format_deployment_info(self, deployment) -> dict[str, Any]:
         """Format deployment information for display."""
         return {
             "name": deployment.metadata.name,
@@ -248,7 +259,7 @@ class K3sClient:
             "selector": deployment.spec.selector.match_labels or {},
         }
 
-    def _format_service_info(self, service) -> Dict[str, Any]:
+    def _format_service_info(self, service) -> dict[str, Any]:
         """Format service information for display."""
         return {
             "name": service.metadata.name,
@@ -259,6 +270,12 @@ class K3sClient:
             # read either so older installs keep working
             "external_ips": (getattr(service.spec, "external_ips", None)
                              or getattr(service.spec, "external_i_ps", None) or []),
+            # Where K3s ServiceLB (or another controller) puts a LoadBalancer's address
+            "load_balancer": [
+                i.ip or i.hostname
+                for i in ((service.status.load_balancer.ingress or [])
+                          if service.status and service.status.load_balancer else [])
+            ],
             "ports": [
                 {
                     "name": p.name,
@@ -274,7 +291,7 @@ class K3sClient:
             "labels": service.metadata.labels or {},
         }
 
-    def _format_node_info(self, node) -> Dict[str, Any]:
+    def _format_node_info(self, node) -> dict[str, Any]:
         """Format node information for display."""
         # Get node conditions
         conditions = {c.type: c.status for c in node.status.conditions or []}
@@ -306,11 +323,14 @@ class K3sClient:
                 for addr in node.status.addresses or []
             ],
             "conditions": conditions,
+            "unschedulable": bool(node.spec.unschedulable),
+            "taints": [f"{t.key}{'=' + t.value if t.value else ''}:{t.effect}" for t in node.spec.taints or []],
+            "k3s": self._k3s_node_info(node),
             "created": node.metadata.creation_timestamp.isoformat() if node.metadata.creation_timestamp else None,
             "labels": node.metadata.labels or {},
         }
 
-    async def get_pods(self, namespace: Optional[str] = None, labels: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def get_pods(self, namespace: str | None = None, labels: str | None = None) -> list[dict[str, Any]]:
         """
         List pods in a namespace or across all namespaces.
 
@@ -334,9 +354,9 @@ class K3sClient:
 
             return [self._format_pod_info(pod) for pod in pods.items]
         except ApiException as e:
-            raise Exception(f"Failed to list pods: {e}")
+            raise Exception(f"Failed to list pods: {self._api_error_message(e)}") from None
 
-    async def get_deployments(self, namespace: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def get_deployments(self, namespace: str | None = None) -> list[dict[str, Any]]:
         """
         List deployments in a namespace or across all namespaces.
 
@@ -354,9 +374,9 @@ class K3sClient:
 
             return [self._format_deployment_info(d) for d in deployments.items]
         except ApiException as e:
-            raise Exception(f"Failed to list deployments: {e}")
+            raise Exception(f"Failed to list deployments: {self._api_error_message(e)}") from None
 
-    async def get_deployment(self, name: str, namespace: str) -> Dict[str, Any]:
+    async def get_deployment(self, name: str, namespace: str) -> dict[str, Any]:
         """
         Get a specific deployment.
 
@@ -371,9 +391,9 @@ class K3sClient:
             deployment = self.apps_v1.read_namespaced_deployment(name=name, namespace=namespace)
             return self._format_deployment_info(deployment)
         except ApiException as e:
-            raise Exception(f"Failed to get deployment {name}: {e}")
+            raise Exception(f"Failed to get deployment {name}: {self._api_error_message(e)}") from None
 
-    async def get_services(self, namespace: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def get_services(self, namespace: str | None = None) -> list[dict[str, Any]]:
         """
         List services in a namespace or across all namespaces.
 
@@ -391,9 +411,9 @@ class K3sClient:
 
             return [self._format_service_info(s) for s in services.items]
         except ApiException as e:
-            raise Exception(f"Failed to list services: {e}")
+            raise Exception(f"Failed to list services: {self._api_error_message(e)}") from None
 
-    async def get_nodes(self) -> List[Dict[str, Any]]:
+    async def get_nodes(self) -> list[dict[str, Any]]:
         """
         List all nodes in the cluster.
 
@@ -404,29 +424,29 @@ class K3sClient:
             nodes = self.core_v1.list_node()
             return [self._format_node_info(node) for node in nodes.items]
         except ApiException as e:
-            raise Exception(f"Failed to list nodes: {e}")
+            raise Exception(f"Failed to list nodes: {self._api_error_message(e)}") from None
 
     @staticmethod
-    def _ts(value) -> Optional[str]:
+    def _ts(value) -> str | None:
         """ISO timestamp or None."""
         return value.isoformat() if value else None
 
     @staticmethod
-    def _images(pod_spec) -> List[str]:
+    def _images(pod_spec) -> list[str]:
         """Container images in a pod spec."""
         return [c.image for c in pod_spec.containers] if pod_spec else []
 
-    def _list(self, namespaced_fn, all_fn, namespace: Optional[str], what: str,
-              labels: Optional[str] = None):
+    def _list(self, namespaced_fn, all_fn, namespace: str | None, what: str,
+              labels: str | None = None):
         """List objects in one namespace or all of them."""
         try:
             if namespace:
                 return namespaced_fn(namespace=namespace, label_selector=labels or "").items
             return all_fn(label_selector=labels or "").items
         except ApiException as e:
-            raise Exception(f"Failed to list {what}: {e}")
+            raise Exception(f"Failed to list {what}: {self._api_error_message(e)}") from None
 
-    async def get_statefulsets(self, namespace: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def get_statefulsets(self, namespace: str | None = None) -> list[dict[str, Any]]:
         """List StatefulSets with replica counts and images."""
         items = self._list(self.apps_v1.list_namespaced_stateful_set,
                            self.apps_v1.list_stateful_set_for_all_namespaces, namespace, "statefulsets")
@@ -444,7 +464,7 @@ class K3sClient:
             for s in items
         ]
 
-    async def get_daemonsets(self, namespace: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def get_daemonsets(self, namespace: str | None = None) -> list[dict[str, Any]]:
         """List DaemonSets with scheduling and readiness counts."""
         items = self._list(self.apps_v1.list_namespaced_daemon_set,
                            self.apps_v1.list_daemon_set_for_all_namespaces, namespace, "daemonsets")
@@ -463,7 +483,7 @@ class K3sClient:
             for d in items
         ]
 
-    async def get_jobs(self, namespace: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def get_jobs(self, namespace: str | None = None) -> list[dict[str, Any]]:
         """List Jobs with their outcome and the CronJob that created them."""
         items = self._list(self.batch_v1.list_namespaced_job,
                            self.batch_v1.list_job_for_all_namespaces, namespace, "jobs")
@@ -494,7 +514,7 @@ class K3sClient:
             })
         return jobs
 
-    async def get_cronjobs(self, namespace: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def get_cronjobs(self, namespace: str | None = None) -> list[dict[str, Any]]:
         """List CronJobs with schedule and last run times."""
         items = self._list(self.batch_v1.list_namespaced_cron_job,
                            self.batch_v1.list_cron_job_for_all_namespaces, namespace, "cronjobs")
@@ -512,12 +532,12 @@ class K3sClient:
             for c in items
         ]
 
-    async def get_ingresses(self, namespace: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def get_ingresses(self, namespace: str | None = None) -> list[dict[str, Any]]:
         """List Ingresses with hosts, paths, backends, TLS and load balancer addresses."""
         items = self._list(self.networking_v1.list_namespaced_ingress,
                            self.networking_v1.list_ingress_for_all_namespaces, namespace, "ingresses")
 
-        def backend(b) -> Optional[str]:
+        def backend(b) -> str | None:
             if b is None:
                 return None
             if b.service:
@@ -551,8 +571,8 @@ class K3sClient:
             })
         return ingresses
 
-    async def get_configmaps(self, namespace: Optional[str] = None,
-                             name: Optional[str] = None) -> Any:
+    async def get_configmaps(self, namespace: str | None = None,
+                             name: str | None = None) -> Any:
         """
         List ConfigMaps with their keys, or return one ConfigMap's data.
 
@@ -567,7 +587,7 @@ class K3sClient:
             try:
                 cm = self.core_v1.read_namespaced_config_map(name=name, namespace=namespace)
             except ApiException as e:
-                raise Exception(f"Failed to get configmap {name}: {e}")
+                raise Exception(f"Failed to get configmap {name}: {self._api_error_message(e)}") from None
             limit = 4000
             data = {
                 k: v if len(v) <= limit else v[:limit] + f"\n… [truncated, {len(v)} chars]"
@@ -592,7 +612,7 @@ class K3sClient:
             for c in items
         ]
 
-    async def get_pvcs(self, namespace: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def get_pvcs(self, namespace: str | None = None) -> list[dict[str, Any]]:
         """List PersistentVolumeClaims with status, size, storage class and bound volume."""
         items = self._list(self.core_v1.list_namespaced_persistent_volume_claim,
                            self.core_v1.list_persistent_volume_claim_for_all_namespaces,
@@ -611,7 +631,7 @@ class K3sClient:
             for c in items
         ]
 
-    async def scale_deployment(self, name: str, namespace: str, replicas: int) -> Dict[str, Any]:
+    async def scale_deployment(self, name: str, namespace: str, replicas: int) -> dict[str, Any]:
         """
         Scale a deployment to a specific number of replicas.
 
@@ -639,9 +659,9 @@ class K3sClient:
                 "status": "Scaled successfully"
             }
         except ApiException as e:
-            raise Exception(f"Failed to scale deployment {name}: {e}")
+            raise Exception(f"Failed to scale deployment {name}: {self._api_error_message(e)}") from None
 
-    async def restart_pod(self, name: str, namespace: str) -> Dict[str, Any]:
+    async def restart_pod(self, name: str, namespace: str) -> dict[str, Any]:
         """
         Restart a pod by deleting it (will be recreated by controller).
 
@@ -660,7 +680,7 @@ class K3sClient:
                 "status": "Pod deleted (will be recreated by controller)"
             }
         except ApiException as e:
-            raise Exception(f"Failed to delete pod {name}: {e}")
+            raise Exception(f"Failed to delete pod {name}: {self._api_error_message(e)}") from None
 
     # Rollouts ---------------------------------------------------------------
 
@@ -680,7 +700,7 @@ class K3sClient:
             raise Exception(f"Rollouts work on Deployments, StatefulSets and DaemonSets, not {kind!r}")
         return suffix
 
-    async def rollout_restart(self, kind: str, name: str, namespace: str) -> Dict[str, Any]:
+    async def rollout_restart(self, kind: str, name: str, namespace: str) -> dict[str, Any]:
         """
         Restart a workload's pods with a rolling update, like `kubectl rollout restart`.
 
@@ -695,12 +715,12 @@ class K3sClient:
                 name=name, namespace=namespace, body=body, field_manager=FIELD_MANAGER)
         except ApiException as e:
             raise Exception(f"Failed to restart {self._KIND_NAMES[suffix]} {name}: "
-                            f"{self._api_error_message(e)}")
+                            f"{self._api_error_message(e)}") from None
         return {"kind": self._KIND_NAMES[suffix], "name": name, "namespace": namespace,
                 "restarted_at": now,
                 "status": "Rolling restart started; check progress with rollout_status"}
 
-    def _rollout_state(self, suffix: str, obj) -> Dict[str, Any]:
+    def _rollout_state(self, suffix: str, obj) -> dict[str, Any]:
         """Work out whether a rollout is finished, following kubectl's rules."""
         spec, status = obj.spec, obj.status
         observed = (status.observed_generation or 0) >= (obj.metadata.generation or 0)
@@ -761,7 +781,7 @@ class K3sClient:
         return {"done": done, "message": message, **counts}
 
     async def rollout_status(self, kind: str, name: str, namespace: str,
-                             wait_seconds: int = 0) -> Dict[str, Any]:
+                             wait_seconds: int = 0) -> dict[str, Any]:
         """
         Report whether a workload's rollout has finished, optionally waiting for it.
 
@@ -779,7 +799,7 @@ class K3sClient:
                 obj = read(name=name, namespace=namespace)
             except ApiException as e:
                 raise Exception(f"Failed to get {self._KIND_NAMES[suffix]} {name}: "
-                                f"{self._api_error_message(e)}")
+                                f"{self._api_error_message(e)}") from None
             state = self._rollout_state(suffix, obj)
             if state["done"] or state.get("failed") or asyncio.get_running_loop().time() >= deadline:
                 break
@@ -795,7 +815,7 @@ class K3sClient:
             replica_sets = self.apps_v1.list_namespaced_replica_set(
                 namespace=namespace, label_selector=selector).items
         except ApiException as e:
-            raise Exception(f"Failed to read deployment {name}: {self._api_error_message(e)}")
+            raise Exception(f"Failed to read deployment {name}: {self._api_error_message(e)}") from None
 
         revisions = {}
         for rs in replica_sets:
@@ -806,7 +826,7 @@ class K3sClient:
                 revisions[int(rev)] = rs
         return deployment, revisions
 
-    async def rollout_history(self, name: str, namespace: str) -> Dict[str, Any]:
+    async def rollout_history(self, name: str, namespace: str) -> dict[str, Any]:
         """List a deployment's revisions with their images and change cause."""
         deployment, revisions = self._deployment_revisions(name, namespace)
         current = (deployment.metadata.annotations or {}).get("deployment.kubernetes.io/revision")
@@ -827,7 +847,7 @@ class K3sClient:
         }
 
     async def rollout_undo(self, name: str, namespace: str,
-                           to_revision: Optional[int] = None) -> Dict[str, Any]:
+                           to_revision: int | None = None) -> dict[str, Any]:
         """
         Roll a deployment back to an earlier revision, like `kubectl rollout undo`.
 
@@ -859,7 +879,7 @@ class K3sClient:
             self.apps_v1.patch_namespaced_deployment(
                 name=name, namespace=namespace, body=patch, field_manager=FIELD_MANAGER)
         except ApiException as e:
-            raise Exception(f"Failed to roll back deployment {name}: {self._api_error_message(e)}")
+            raise Exception(f"Failed to roll back deployment {name}: {self._api_error_message(e)}") from None
         return {
             "name": name,
             "namespace": namespace,
@@ -870,7 +890,7 @@ class K3sClient:
 
     # Nodes ------------------------------------------------------------------
 
-    async def set_node_schedulable(self, name: str, schedulable: bool) -> Dict[str, Any]:
+    async def set_node_schedulable(self, name: str, schedulable: bool) -> dict[str, Any]:
         """Cordon (schedulable=False) or uncordon (schedulable=True) a node."""
         try:
             node = self.core_v1.patch_node(
@@ -878,7 +898,7 @@ class K3sClient:
                 field_manager=FIELD_MANAGER)
         except ApiException as e:
             action = "uncordon" if schedulable else "cordon"
-            raise Exception(f"Failed to {action} node {name}: {self._api_error_message(e)}")
+            raise Exception(f"Failed to {action} node {name}: {self._api_error_message(e)}") from None
         return {
             "name": name,
             "schedulable": not node.spec.unschedulable,
@@ -886,35 +906,8 @@ class K3sClient:
             else "Cordoned: no new pods will be scheduled here; running pods stay",
         }
 
-    async def get_logs(self, pod_name: str, namespace: str, container: Optional[str] = None,
-                      tail_lines: int = 100, previous: bool = False) -> str:
-        """
-        Get logs from a pod.
-
-        Args:
-            pod_name: Pod name
-            namespace: Namespace
-            container: Container name (optional, uses first container if not specified)
-            tail_lines: Number of lines to tail
-            previous: Return logs from the previous (crashed) container instance
-
-        Returns:
-            Pod logs as string
-        """
-        try:
-            logs = self.core_v1.read_namespaced_pod_log(
-                name=pod_name,
-                namespace=namespace,
-                container=container,
-                tail_lines=tail_lines,
-                previous=previous
-            )
-            return logs
-        except ApiException as e:
-            raise Exception(f"Failed to get logs for pod {pod_name}: {e}")
-
     @staticmethod
-    def _format_event(event) -> Dict[str, Any]:
+    def _format_event(event) -> dict[str, Any]:
         """Format an event for output."""
         last_seen = event.last_timestamp or event.event_time or event.metadata.creation_timestamp
         obj = event.involved_object
@@ -928,9 +921,9 @@ class K3sClient:
             "last_seen": last_seen.isoformat() if last_seen else None,
         }
 
-    async def get_events(self, namespace: Optional[str] = None, name: Optional[str] = None,
-                         kind: Optional[str] = None, event_type: Optional[str] = None,
-                         limit: int = 50) -> List[Dict[str, Any]]:
+    async def get_events(self, namespace: str | None = None, name: str | None = None,
+                         kind: str | None = None, event_type: str | None = None,
+                         limit: int = 50) -> list[dict[str, Any]]:
         """
         List events, newest first.
 
@@ -961,14 +954,14 @@ class K3sClient:
             else:
                 events = self.core_v1.list_event_for_all_namespaces(field_selector=field_selector)
         except ApiException as e:
-            raise Exception(f"Failed to list events: {e}")
+            raise Exception(f"Failed to list events: {self._api_error_message(e)}") from None
 
         formatted = [self._format_event(ev) for ev in events.items]
         formatted.sort(key=lambda ev: ev["last_seen"] or "", reverse=True)
         return formatted[:limit]
 
     @staticmethod
-    def _format_container_state(state) -> Optional[Dict[str, Any]]:
+    def _format_container_state(state) -> dict[str, Any] | None:
         """Format a container state (waiting, running or terminated)."""
         if state is None:
             return None
@@ -989,7 +982,7 @@ class K3sClient:
             }
         return None
 
-    async def describe_pod(self, name: str, namespace: str) -> Dict[str, Any]:
+    async def describe_pod(self, name: str, namespace: str) -> dict[str, Any]:
         """
         Describe a pod: status, conditions, container states and recent events.
 
@@ -1005,7 +998,7 @@ class K3sClient:
         try:
             pod = self.core_v1.read_namespaced_pod(name=name, namespace=namespace)
         except ApiException as e:
-            raise Exception(f"Failed to get pod {name}: {e}")
+            raise Exception(f"Failed to get pod {name}: {self._api_error_message(e)}") from None
 
         specs = {c.name: c for c in (pod.spec.init_containers or []) + pod.spec.containers}
         statuses = (pod.status.init_container_statuses or []) + (pod.status.container_statuses or [])
@@ -1047,7 +1040,7 @@ class K3sClient:
         }
 
     @staticmethod
-    def _format_usage(usage: Dict[str, str]) -> Dict[str, Any]:
+    def _format_usage(usage: dict[str, str]) -> dict[str, Any]:
         """Convert metrics-server quantities to millicores and MiB."""
         return {
             "cpu_millicores": round(parse_quantity(usage.get("cpu", "0")) * 1000),
@@ -1055,7 +1048,7 @@ class K3sClient:
         }
 
     async def get_resource_usage(self, kind: str = "pods",
-                                 namespace: Optional[str] = None) -> List[Dict[str, Any]]:
+                                 namespace: str | None = None) -> list[dict[str, Any]]:
         """
         Get current CPU and memory usage from metrics-server.
 
@@ -1098,8 +1091,8 @@ class K3sClient:
                 items = self.custom_objects.list_cluster_custom_object(group, version, "pods")
         except ApiException as e:
             if e.status == 404:
-                raise Exception("Metrics API not available: is metrics-server installed?")
-            raise Exception(f"Failed to get resource usage: {e}")
+                raise Exception("Metrics API not available: is metrics-server installed?") from None
+            raise Exception(f"Failed to get resource usage: {self._api_error_message(e)}") from None
 
         return [
             {
@@ -1113,8 +1106,8 @@ class K3sClient:
             for i in items.get("items", [])
         ]
 
-    async def execute_command(self, pod_name: str, namespace: str, command: List[str],
-                             container: Optional[str] = None) -> str:
+    async def execute_command(self, pod_name: str, namespace: str, command: list[str],
+                             container: str | None = None) -> str:
         """
         Execute a command in a pod.
 
@@ -1141,7 +1134,7 @@ class K3sClient:
             )
             return resp
         except ApiException as e:
-            raise Exception(f"Failed to execute command in pod {pod_name}: {e}")
+            raise Exception(f"Failed to execute command in pod {pod_name}: {self._api_error_message(e)}") from None
 
     @property
     def dynamic(self) -> DynamicClient:
@@ -1159,7 +1152,7 @@ class K3sClient:
             return f"{e.status} {e.reason}"
 
     @staticmethod
-    def _content(obj) -> Dict[str, Any]:
+    def _content(obj) -> dict[str, Any]:
         """An object as a dict, minus field-ownership bookkeeping."""
         data = obj.to_dict()
         meta = data.get("metadata", {})
@@ -1167,8 +1160,8 @@ class K3sClient:
             meta.pop(key, None)
         return data
 
-    async def apply_manifest(self, manifest_yaml: str, namespace: Optional[str] = None,
-                             dry_run: bool = False, force: bool = False) -> Dict[str, Any]:
+    async def apply_manifest(self, manifest_yaml: str, namespace: str | None = None,
+                             dry_run: bool = False, force: bool = False) -> dict[str, Any]:
         """
         Apply a Kubernetes manifest with server-side apply, like `kubectl apply --server-side`.
 
@@ -1186,21 +1179,7 @@ class K3sClient:
         Returns:
             Per-document results
         """
-        try:
-            docs = [d for d in yaml.safe_load_all(manifest_yaml) if d]
-        except yaml.YAMLError as e:
-            raise Exception(f"Failed to parse YAML manifest: {e}")
-
-        objects = []
-        for doc in docs:
-            if not isinstance(doc, dict):
-                raise Exception("Each YAML document must be a mapping")
-            if doc.get("kind", "").endswith("List") and isinstance(doc.get("items"), list):
-                objects.extend(doc["items"])
-            else:
-                objects.append(doc)
-        if not objects:
-            raise Exception("Manifest contains no objects")
+        objects = self._manifest_objects(manifest_yaml)
 
         results = []
         for obj in objects:
@@ -1208,7 +1187,7 @@ class K3sClient:
             api_version = obj.get("apiVersion")
             metadata = obj.setdefault("metadata", {})
             name = metadata.get("name")
-            entry: Dict[str, Any] = {"kind": kind, "name": name}
+            entry: dict[str, Any] = {"kind": kind, "name": name}
 
             try:
                 if not kind or not api_version:
@@ -1261,7 +1240,7 @@ class K3sClient:
             "results": results,
         }
 
-    def _resolve_kind(self, kind: str, api_version: Optional[str] = None):
+    def _resolve_kind(self, kind: str, api_version: str | None = None):
         """
         Find the API resource for a kind, like kubectl does.
 
@@ -1300,9 +1279,9 @@ class K3sClient:
             raise Exception(f"{kind!r} is ambiguous ({options}); pass api_version")
         return found[0]
 
-    async def get_resource(self, kind: str, name: Optional[str] = None,
-                           namespace: Optional[str] = None, api_version: Optional[str] = None,
-                           labels: Optional[str] = None, limit: int = 100) -> Any:
+    async def get_resource(self, kind: str, name: str | None = None,
+                           namespace: str | None = None, api_version: str | None = None,
+                           labels: str | None = None, limit: int = 100) -> Any:
         """
         Read objects of any kind, including custom resources.
 
@@ -1333,7 +1312,7 @@ class K3sClient:
                                   limit=limit)
         except ApiException as e:
             target = f"{resource.kind} {name}" if name else resource.name
-            raise Exception(f"Failed to get {target}: {self._api_error_message(e)}")
+            raise Exception(f"Failed to get {target}: {self._api_error_message(e)}") from None
 
         items = []
         for item in result.to_dict().get("items", []):
@@ -1356,8 +1335,8 @@ class K3sClient:
         return response
 
     async def delete_resource(self, kind: str, name: str, namespace: str,
-                              api_version: Optional[str] = None,
-                              dry_run: bool = False) -> Dict[str, Any]:
+                              api_version: str | None = None,
+                              dry_run: bool = False) -> dict[str, Any]:
         """
         Delete a Kubernetes object of any kind, including custom resources.
 
@@ -1375,13 +1354,13 @@ class K3sClient:
         obj_namespace = namespace if resource.namespaced else None
         # The API server reads delete options from the body when there is one and
         # then ignores the query string, so dryRun must go in the body too.
-        options: Dict[str, Any] = {"propagationPolicy": "Background"}
+        options: dict[str, Any] = {"propagationPolicy": "Background"}
         if dry_run:
             options["dryRun"] = ["All"]
         try:
             resource.delete(name=name, namespace=obj_namespace, body=options)
         except ApiException as e:
-            raise Exception(f"Failed to delete {resource.kind} {name}: {self._api_error_message(e)}")
+            raise Exception(f"Failed to delete {resource.kind} {name}: {self._api_error_message(e)}") from None
 
         result = {"kind": resource.kind, "api_version": resource.group_version, "name": name}
         if obj_namespace:
@@ -1389,7 +1368,7 @@ class K3sClient:
         result["status"] = "Would be deleted (dry run)" if dry_run else "Deleted"
         return result
 
-    async def get_namespaces(self) -> List[Dict[str, Any]]:
+    async def get_namespaces(self) -> list[dict[str, Any]]:
         """
         List all namespaces in the cluster.
 
@@ -1408,9 +1387,9 @@ class K3sClient:
                 for ns in namespaces.items
             ]
         except ApiException as e:
-            raise Exception(f"Failed to list namespaces: {e}")
+            raise Exception(f"Failed to list namespaces: {self._api_error_message(e)}") from None
 
-    async def get_cluster_info(self) -> Dict[str, Any]:
+    async def get_cluster_info(self) -> dict[str, Any]:
         """
         Get cluster information.
 
@@ -1444,7 +1423,7 @@ class K3sClient:
                 },
             }
         except ApiException as e:
-            raise Exception(f"Failed to get cluster info: {e}")
+            raise Exception(f"Failed to get cluster info: {self._api_error_message(e)}") from None
 
 
 # Initialize K3s client
@@ -1660,11 +1639,12 @@ TOOLS = [
     ),
     Tool(
         name="rollout_history",
-        description="List a Deployment's revisions with their images and change cause, newest first",
+        description="List a Deployment's, StatefulSet's or DaemonSet's revisions with their images and change cause, newest first",
         inputSchema={
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "Deployment name"},
+                "kind": {"type": "string", "enum": ["Deployment", "StatefulSet", "DaemonSet"], "description": "Workload kind (default: Deployment)"},
+                "name": {"type": "string", "description": "Workload name"},
                 "namespace": {"type": "string", "description": "Namespace (default: default)"}
             },
             "required": ["name"]
@@ -1730,20 +1710,24 @@ TOOLS = [
     ),
     Tool(
         name="get_logs",
-        description="Get logs from a pod. Can specify container and number of lines to tail.",
+        description="Get logs from one pod, or from every pod a label selector or workload (deployment/web, job/backup) matches, like kubectl logs -l. Output is capped by tail_lines and limit_bytes.",
         inputSchema={
             "type": "object",
             "properties": {
-                "pod_name": {"type": "string", "description": "Pod name"},
+                "pod_name": {"type": "string", "description": "Pod name (or give labels or workload)"},
+                "labels": {"type": "string", "description": "Label selector; reads up to 10 matching pods"},
+                "workload": {"type": "string", "description": "kind/name whose pods to read, e.g. deployment/web, statefulset/db, job/backup"},
                 "namespace": {"type": "string", "description": "Namespace (default: default)"},
-                "container": {"type": "string", "description": "Container name (optional)"},
-                "tail_lines": {"type": "integer", "description": "Number of lines to tail (default: 100)"},
+                "container": {"type": "string", "description": "Container name (default: the pod's default container, or each container)"},
+                "tail_lines": {"type": "integer", "description": "Lines per container (default: 100, max: 5000)"},
+                "since_seconds": {"type": "integer", "description": "Only lines newer than this many seconds"},
+                "timestamps": {"type": "boolean", "description": "Prefix each line with its timestamp (default: false)"},
+                "limit_bytes": {"type": "integer", "description": "Cap per container (default: 200000)"},
                 "previous": {
                     "type": "boolean",
                     "description": "Logs from the previous container instance, e.g. after a crash (default: false)"
                 }
-            },
-            "required": ["pod_name"]
+            }
         },
     ),
     Tool(
@@ -1798,11 +1782,12 @@ TOOLS = [
     ),
     Tool(
         name="rollout_undo",
-        description="Roll a Deployment back to an earlier revision (default: the previous one), like kubectl rollout undo",
+        description="Roll a Deployment, StatefulSet or DaemonSet back to an earlier revision (default: the previous one), like kubectl rollout undo",
         inputSchema={
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "Deployment name"},
+                "kind": {"type": "string", "enum": ["Deployment", "StatefulSet", "DaemonSet"], "description": "Workload kind (default: Deployment)"},
+                "name": {"type": "string", "description": "Workload name"},
                 "namespace": {"type": "string", "description": "Namespace (default: default)"},
                 "to_revision": {"type": "integer", "description": "Revision to roll back to (see rollout_history)"}
             },
@@ -1919,10 +1904,41 @@ PROVISIONING_TOOLS = [
 ]
 
 
+TOOLS.extend(API_TOOLS)
+
+# Tools that only read; everything else changes the cluster (or, for the
+# provisioning tools, machines)
+READ_TOOLS = READ_ONLY_TOOLS | {
+    "get_pods", "get_deployments", "get_deployment", "get_services", "get_statefulsets",
+    "get_daemonsets", "get_jobs", "get_cronjobs", "get_ingresses", "get_configmaps", "get_pvcs",
+    "get_resource", "rollout_status", "rollout_history", "list_clusters", "list_distributions",
+    "cluster_status", "get_nodes", "get_logs", "get_events", "describe_pod", "get_resource_usage",
+    "get_namespaces", "get_cluster_info", "plan_cluster",
+}
+# Switching clusters changes nothing in any cluster, so read-only mode keeps it
+READ_ONLY_MODE_TOOLS = READ_TOOLS | {"use_cluster"}
+DESTRUCTIVE = DESTRUCTIVE_TOOLS | {"restart_pod", "execute_command", "apply_manifest",
+                                   "delete_resource", "rollout_undo", "create_cluster"}
+IDEMPOTENT = IDEMPOTENT_TOOLS | {"scale_deployment", "cordon_node", "uncordon_node",
+                                 "apply_manifest", "delete_resource", "use_cluster"}
+
+for _tool in TOOLS + PROVISIONING_TOOLS:
+    _read = _tool.name in READ_TOOLS
+    _tool.annotations = ToolAnnotations(
+        readOnlyHint=_read,
+        destructiveHint=None if _read else _tool.name in DESTRUCTIVE,
+        idempotentHint=None if _read else _tool.name in IDEMPOTENT,
+        openWorldHint=_tool.name in ("list_distributions", "plan_cluster", "create_cluster"),
+    )
+
+
 @app.list_tools()
 async def list_tools() -> list[Tool]:
     """List available tools."""
-    return TOOLS + PROVISIONING_TOOLS if PROVISIONING else TOOLS
+    tools = TOOLS + PROVISIONING_TOOLS if PROVISIONING else TOOLS
+    if READ_ONLY:
+        tools = [t for t in tools if t.name in READ_ONLY_MODE_TOOLS]
+    return tools
 
 
 @app.call_tool()
@@ -1942,8 +1958,13 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent]:
         if "namespace" in arguments and not arguments.get("namespace"):
             arguments["namespace"] = DEFAULT_NAMESPACE
 
+        if READ_ONLY and name not in READ_ONLY_MODE_TOOLS:
+            raise ValueError(f"{name} changes the cluster and K3S_READ_ONLY is on")
+
         # Route to appropriate handler
-        if name == "get_pods":
+        if name in API_HANDLERS:
+            result = await API_HANDLERS[name](k3s, arguments)
+        elif name == "get_pods":
             result = await k3s.get_pods(
                 namespace=arguments.get("namespace"),
                 labels=arguments.get("labels")
@@ -1982,10 +2003,15 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent]:
                 wait_seconds=arguments.get("wait_seconds", 0)
             )
         elif name == "rollout_history":
-            result = await k3s.rollout_history(
-                name=arguments["name"],
-                namespace=arguments.get("namespace", DEFAULT_NAMESPACE)
-            )
+            suffix = k3s._rollout_kind(arguments.get("kind") or "Deployment")
+            if suffix == "deployment":
+                result = await k3s.rollout_history(
+                    name=arguments["name"],
+                    namespace=arguments.get("namespace", DEFAULT_NAMESPACE)
+                )
+            else:
+                result = await k3s.revision_history(
+                    suffix, arguments["name"], arguments.get("namespace", DEFAULT_NAMESPACE))
         elif name == "rollout_restart":
             result = await k3s.rollout_restart(
                 kind=arguments.get("kind", "Deployment"),
@@ -1993,11 +2019,17 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent]:
                 namespace=arguments.get("namespace", DEFAULT_NAMESPACE)
             )
         elif name == "rollout_undo":
-            result = await k3s.rollout_undo(
-                name=arguments["name"],
-                namespace=arguments.get("namespace", DEFAULT_NAMESPACE),
-                to_revision=arguments.get("to_revision")
-            )
+            suffix = k3s._rollout_kind(arguments.get("kind") or "Deployment")
+            if suffix == "deployment":
+                result = await k3s.rollout_undo(
+                    name=arguments["name"],
+                    namespace=arguments.get("namespace", DEFAULT_NAMESPACE),
+                    to_revision=arguments.get("to_revision")
+                )
+            else:
+                result = await k3s.revision_undo(
+                    suffix, arguments["name"], arguments.get("namespace", DEFAULT_NAMESPACE),
+                    arguments.get("to_revision"))
         elif name in ("cordon_node", "uncordon_node"):
             result = await k3s.set_node_schedulable(
                 name=arguments["name"], schedulable=(name == "uncordon_node")
@@ -2042,11 +2074,16 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent]:
             )
         elif name == "get_logs":
             result = await k3s.get_logs(
-                pod_name=arguments["pod_name"],
+                pod_name=arguments.get("pod_name"),
                 namespace=arguments.get("namespace", DEFAULT_NAMESPACE),
                 container=arguments.get("container"),
                 tail_lines=arguments.get("tail_lines", 100),
-                previous=arguments.get("previous", False)
+                previous=arguments.get("previous", False),
+                since_seconds=arguments.get("since_seconds"),
+                timestamps=arguments.get("timestamps", False),
+                labels=arguments.get("labels"),
+                workload=arguments.get("workload"),
+                limit_bytes=arguments.get("limit_bytes"),
             )
         elif name == "get_events":
             result = await k3s.get_events(

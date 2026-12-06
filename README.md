@@ -4,14 +4,14 @@
 
 <p align="center">
   <a href="https://github.com/ry-ops/k3s-mcp-server/releases/latest"><img src="https://img.shields.io/github/v/release/ry-ops/k3s-mcp-server?color=3fd68b" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/tools-36-ffc61c" alt="36 tools">
+  <img src="https://img.shields.io/badge/tools-74-ffc61c" alt="74 tools">
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.10+-3ec7ff" alt="Python 3.10+"></a>
   <a href="https://modelcontextprotocol.io/"><img src="https://img.shields.io/badge/MCP-stdio-b58cff" alt="MCP"></a>
   <a href="https://k3s.io/"><img src="https://img.shields.io/badge/K3s-ff8a1f" alt="K3s"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-8b96ad" alt="MIT"></a>
 </p>
 
-<p align="center"><b>Run your K3s cluster from a conversation.</b> An MCP server that gives Claude, or any MCP client, 36 tools for K3s, built on the official Kubernetes Python client and your kubeconfig.</p>
+<p align="center"><b>Run your K3s cluster from a conversation.</b> An MCP server that gives Claude, or any MCP client, 74 tools for K3s, built on the official Kubernetes Python client and your kubeconfig.</p>
 
 <p align="center">
   <a href="#tools">Tools</a> ·
@@ -39,7 +39,9 @@
 
 ## 🌟 Why this one
 
-- **Reads and writes, 36 tools.** Workloads (deployments, StatefulSets, DaemonSets, Jobs, CronJobs), networking (services, ingresses), config and storage (ConfigMaps, volume claims), nodes, logs and any custom resource to look; scale, restart, roll out, roll back, exec, apply, delete and cordon to act.
+- **Reads and writes, 74 tools.** Workloads, networking, storage, RBAC, autoscaling, disruption budgets, quotas, endpoints, logs and any custom resource to look; scale, patch, label, restart, roll out, roll back, drain, taint, exec, apply, diff, delete and run CronJobs to act.
+- **Knows K3s.** HelmCharts and HelmChartConfig (customise bundled Traefik), Addons, etcd snapshots, Traefik IngressRoutes, ServiceLB pods behind each LoadBalancer, and system-upgrade-controller Plans each have their own tool.
+- **Checks before it acts.** `can_i` and `whoami` ask the API server what this identity may do, `diff_manifest` shows what an apply would change, `explain` reads the cluster's own schema, and `cluster_health` answers "what's broken?" in one call.
 - **Safe rollouts.** Restart a workload with a rolling update, watch it finish, see each revision's images, and roll a bad deploy back. A rollout stuck on a bad image is reported as failed, not left hanging.
 - **Built for troubleshooting.** Events, a pod's container states and exit codes, logs from the crashed container, and live CPU and memory from metrics-server, so *"why is this pod crash-looping?"* gets a real answer.
 - **Apply like kubectl.** `apply_manifest` uses server-side apply: it creates or updates, takes several YAML documents at once, handles any kind including custom resources, and has a dry run. `delete_resource` takes any kind too, with its own dry run.
@@ -48,14 +50,14 @@
 - **Builds clusters too.** With [proxmox-mcp-server](https://github.com/ry-ops/proxmox-mcp-server) making the VMs, `create_cluster` turns them into a K3s cluster over SSH and hands it a scoped identity; join tokens and kubeconfigs never enter the conversation. Opt-in: see [PROVISIONING.md](docs/PROVISIONING.md).
 - **Any client, any number of clusters.** Works with Claude Code, Claude Desktop or any stdio MCP client. Drop scoped kubeconfigs in `~/.kube/clusters/` and switch with *"use lab2"*, no restart; every result names the cluster it came from.
 - **Checks itself first.** `scripts/test-connection.sh` runs the server's own client against your cluster before you connect a client.
-- **Small enough to read.** Two Python modules on the official Kubernetes client, one for the tools and one for building clusters, with no database, no daemon and no state. [ARCHITECTURE.md](docs/ARCHITECTURE.md) maps every tool to its API call and the RBAC it needs.
+- **Small enough to read.** Three Python modules on the official Kubernetes client, two for the tools and one for building clusters, with no database, no daemon and no state. [ARCHITECTURE.md](docs/ARCHITECTURE.md) maps every tool to its API call and the RBAC it needs.
 
 <a id="tools"></a>
 
 ## 🧰 Tools
 
 <p align="center">
-  <img src="docs/rbac.svg" width="100%" alt="Twenty-one tools look and nine change things. With a view role, get_pods is allowed and delete_resource gets 403 Forbidden; with an edit role on one namespace, both are allowed there.">
+  <img src="docs/rbac.svg" width="100%" alt="Most tools look and some change things. With a view role, get_pods is allowed and delete_resource gets 403 Forbidden; with an edit role on one namespace, both are allowed there.">
 </p>
 
 | | Tool | What it does |
@@ -70,7 +72,7 @@
 | 👀 | `get_pvcs` | Volume claims with status, size, storage class and bound volume |
 | 👀 | `get_nodes` | Nodes with roles, Ready and pressure conditions, versions, OS and capacity |
 | 👀 | `get_namespaces` | All namespaces |
-| 👀 | `get_logs` | A pod's logs; choose the container and how many lines to tail, or read the previous (crashed) container's logs |
+| 👀 | `get_logs` | A pod's logs, or every pod a label selector or workload (`deployment/web`, `job/backup`) matches; since a time, with timestamps, or from the previous (crashed) container |
 | 👀 | `get_events` | Events, newest first, filtered by namespace, object, kind or `Warning` |
 | 👀 | `describe_pod` | A pod's conditions, container states, restarts, last exit code and reason, resources and recent events (no environment variables) |
 | 👀 | `get_resource_usage` | CPU and memory for pods or nodes from metrics-server, nodes as a percent of allocatable |
@@ -80,27 +82,45 @@
 | 🔀 | `list_clusters` · `use_cluster` | The clusters in your kubeconfig folder and which is active; switch to another without a restart. Admin kubeconfigs (`*-admin.yaml`) are never offered. |
 | 👀 | `get_resource` | Any kind, including custom resources (K3s `HelmChart`s, Traefik `IngressRoute`s, cert-manager `Certificate`s): list with Ready status, or one whole object. Secrets are refused. |
 | 👀 | `rollout_status` | Whether a Deployment, StatefulSet or DaemonSet has finished rolling out; can wait for it |
-| 👀 | `rollout_history` | A deployment's revisions with images and change cause |
-| ✏️ | `scale_deployment` | Set a deployment's replica count |
+| 👀 | `rollout_history` | A Deployment's, StatefulSet's or DaemonSet's revisions with images and change cause |
+| 👀 | `get_replicasets` · `get_hpas` · `get_pdbs` | ReplicaSets behind each rollout; autoscalers with current and target metrics; disruption budgets and how many evictions they allow now |
+| 👀 | `get_persistent_volumes` · `get_storage_classes` | Volumes with their claim, size and where the data lives; storage classes and which is the default (`local-path` on K3s) |
+| 👀 | `get_endpoints` · `get_network_policies` | A service's ready and not-ready endpoints, with a diagnosis when it has none; what each NetworkPolicy selects and allows, in plain terms |
+| 👀 | `get_roles` · `get_role_bindings` · `get_service_accounts` | RBAC rules, who each binding grants them to, and the roles each service account holds |
+| 👀 | `get_quotas` · `get_secrets` | Quota use against hard limits and LimitRange defaults; Secret names, types and key names (never values) |
+| 🛡️ | `can_i` · `whoami` · `list_permissions` | What this server's identity is and may do, asked of the API server itself |
+| 🩺 | `cluster_health` | API server readyz and livez, node pressure, pods that aren't Running and Ready, and the top recent warnings |
+| 📖 | `api_resources` · `explain` | Every kind the cluster serves, CRDs included; the documentation of any kind or field from the cluster's OpenAPI schema |
+| 🐮 | `get_helm_charts` · `get_k3s_addons` | K3s HelmCharts with install-job status and value overrides; the Addons K3s applies from its manifests folder |
+| 🐮 | `get_etcd_snapshots` · `get_upgrade_plans` | etcd snapshots with node, location and size; system-upgrade-controller Plans and the nodes upgrading now |
+| 🐮 | `get_ingressroutes` · `get_servicelb` | Traefik IngressRoutes (HTTP, TCP, UDP) with rules, services and middlewares; each LoadBalancer's address and the svclb pods behind it |
+| 👀 | `wait_for` · `diff_manifest` | Wait for a condition, a field value or a deletion; see what an apply would change, field by field, before it runs |
+| ✏️ | `scale_deployment` · `scale` | Set a deployment's replica count; or that of anything with a scale subresource |
+| ✏️ | `patch_resource` | Merge, strategic or JSON patch on any object, with dry run |
+| ✏️ | `label_resource` · `annotate_resource` | Set or remove labels and annotations on any object; won't overwrite without `overwrite` |
 | ✏️ | `restart_pod` | Delete a pod so its controller recreates it |
 | ✏️ | `execute_command` | Run a command in a pod's container |
 | ✏️ | `apply_manifest` | Server-side apply of YAML: create or update any kind, several documents at once, with dry run and conflict reporting |
 | ✏️ | `delete_resource` | Delete an object of any kind, by kind or short name (`deploy`, `cm`, `pvc`), with dry run |
 | ✏️ | `rollout_restart` | Restart a Deployment, StatefulSet or DaemonSet with a rolling update |
-| ✏️ | `rollout_undo` | Roll a deployment back to the previous revision or a chosen one |
-| ✏️ | `cordon_node` · `uncordon_node` | Stop or resume scheduling new pods on a node (opt-in RBAC, below) |
+| ✏️ | `rollout_undo` | Roll a Deployment, StatefulSet or DaemonSet back to the previous revision or a chosen one |
+| ✏️ | `rollout_pause` · `rollout_resume` | Hold a Deployment's rollout while you make several changes, then let it go |
+| ✏️ | `trigger_cronjob` · `suspend_cronjob` · `resume_cronjob` | Run a CronJob now; stop and restart its schedule |
+| ✏️ | `set_helm_chart_values` | Customise a K3s HelmChart such as Traefik through a HelmChartConfig |
+| ✏️ | `cordon_node` · `uncordon_node` · `taint_node` | Stop or resume scheduling on a node; add or remove taints (opt-in RBAC, below) |
+| ✏️ | `drain_node` | Cordon and evict a node's pods through the Eviction API, respecting PodDisruptionBudgets, with a dry run (opt-in RBAC, below) |
 
 <a id="safety"></a>
 
 ## 🔒 Safety
 
-There's **no read-only switch**. The server can do whatever the **kubeconfig** it uses is allowed to do, and nine tools change things, including running commands inside containers. So don't hand it cluster-admin. [`deploy/rbac.yaml`](deploy/rbac.yaml) sets up a service account that can:
+The server can do whatever the **kubeconfig** it uses is allowed to do, and 21 tools change things, including running commands inside containers and draining nodes. So don't hand it cluster-admin. Every tool carries MCP annotations (`readOnlyHint`, `destructiveHint`) so clients can tell reads from writes, and `K3S_READ_ONLY=true` hides the writing tools altogether. [`deploy/rbac.yaml`](deploy/rbac.yaml) sets up a service account that can:
 
-- **Read** across the cluster (the built-in **`view`** role, plus nodes). It can't read Secrets.
+- **Read** across the cluster (the built-in **`view`** role, plus nodes, volumes, storage classes, RBAC objects, and the K3s and Traefik custom resources). It can't read Secrets.
 - **Write** only in the namespaces you give an **`edit`** RoleBinding. The file binds `default`; change it, copy the block for more namespaces, or delete it for read-only. Writes anywhere else fail with `403 Forbidden` at the API server.
 - **Custom resources** only if their CRD opts in. `view` and `edit` include a custom resource only when its ClusterRoles aggregate into them, and many CRDs, Traefik's among them, don't. Grant those kinds with your own Role if you want the server to manage them.
 - **Building clusters** is off by default. `plan_cluster` and `create_cluster` run commands as root over SSH with your key, which RBAC can't limit, so they only appear with `K3S_PROVISIONING=true`. See [PROVISIONING.md](docs/PROVISIONING.md).
-- **Nodes** stay read-only. `cordon_node` and `uncordon_node` need [`deploy/rbac-node-ops.yaml`](deploy/rbac-node-ops.yaml), an opt-in extra that lets the server patch nodes cluster-wide.
+- **Nodes** stay read-only. `cordon_node`, `uncordon_node`, `taint_node` and `drain_node` need [`deploy/rbac-node-ops.yaml`](deploy/rbac-node-ops.yaml), an opt-in extra that lets the server patch nodes and evict pods cluster-wide.
 
 Apply it with your admin kubeconfig, then build a kubeconfig for the server from the service account's token:
 
@@ -183,6 +203,7 @@ The server tells your client on connect whether cluster building is on, so if yo
 | `K3S_DEFAULT_NAMESPACE` | `default` | Where single-object tools act when a call doesn't name a namespace. List tools search all namespaces instead. |
 | `K3S_KUBECONFIG_DIR` | `~/.kube/clusters` | A folder of kubeconfigs that `use_cluster` switches between, and where `create_cluster` writes new ones. Files ending in `-admin.yaml` are skipped. |
 | `K3S_PROVISIONING` | `false` | `true` adds `plan_cluster` and `create_cluster`, which run commands over SSH with your key. See [PROVISIONING.md](docs/PROVISIONING.md). |
+| `K3S_READ_ONLY` | `false` | `true` offers only the tools that read (plus `use_cluster`), and refuses the rest even if called |
 | `K3S_DEBUG` | `false` | Extra startup logging to stderr |
 
 <a id="guides"></a>
@@ -196,7 +217,7 @@ The server tells your client on connect whether cluster building is on, so if yo
 | [PROVISIONING.md](docs/PROVISIONING.md) | Building a K3s cluster with proxmox-mcp-server: what nodes need, what gets written, how secrets stay out |
 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) | How a call flows, namespace rules, every tool's API call and RBAC, known limits |
 | [deploy/rbac.yaml](deploy/rbac.yaml) | The service account, roles and bindings |
-| [deploy/rbac-node-ops.yaml](deploy/rbac-node-ops.yaml) | Optional: lets the server cordon and uncordon nodes |
+| [deploy/rbac-node-ops.yaml](deploy/rbac-node-ops.yaml) | Optional: lets the server cordon, taint and drain nodes |
 
 <a id="troubleshooting"></a>
 
@@ -240,21 +261,20 @@ Use absolute paths, check the config is valid JSON, and quit Claude Desktop comp
 Planned, not built yet:
 
 - [ ] **More distributions.** RKE2 and kubeadm for `create_cluster`, then Talos; highly available control planes; a teardown tool.
-- [ ] **Tests and CI.** A pytest suite for the server's logic (rollout rules, kind lookup, apply results, the Secrets refusal) and a workflow that runs lint and tests on every pull request.
 - [ ] **Follow logs.** Stream new lines from a pod instead of returning the last *N*.
-- [ ] **Drain nodes.** Evict a node's pods after `cordon_node`, respecting PodDisruptionBudgets.
-- [ ] **Roll back StatefulSets and DaemonSets.** `rollout_history` and `rollout_undo` from their ControllerRevisions; today they cover Deployments only.
-- [ ] **Secret metadata.** Names, types and key names for Secrets. Their values stay out of the conversation on purpose.
+- [ ] **MCP SDK 2.x.** Move from the 1.x low-level server, adding structured output.
 
 ## 🧱 Project layout
 
 ```
-src/k3s_mcp_server/server.py      the server that gets packaged and installed (36 tools)
+src/k3s_mcp_server/server.py      the server: K3sClient, the core tools, the router and entry points
+src/k3s_mcp_server/api.py         permissions, drain, patch, diffs, discovery, health, summaries and K3s kinds
+tests/                            unit tests, and an integration smoke test for a real cluster
 src/k3s_mcp_server/provision.py   cluster building over SSH: plan_cluster, create_cluster
 docs/                             QUICKSTART, CLIENTS, PROVISIONING and ARCHITECTURE guides, and the animations on this page
 scripts/                          setup.sh and test-connection.sh
 deploy/rbac.yaml                  a least-privilege service account for the server
-deploy/rbac-node-ops.yaml         optional: node cordon and uncordon
+deploy/rbac-node-ops.yaml         optional: node cordon, taint and drain
 ```
 
 Dependencies: `mcp`, `kubernetes` (the official client) and `pyyaml`.
