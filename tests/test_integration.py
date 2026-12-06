@@ -37,7 +37,7 @@ def live():
 async def test_every_argument_free_read_tool_succeeds(live):
     failures = {}
     for tool in live.TOOLS:
-        required = tool.inputSchema.get("required")
+        required = tool.input_schema.get("required")
         if tool.name not in live.READ_TOOLS or required or tool.name in SKIP:
             continue
         try:

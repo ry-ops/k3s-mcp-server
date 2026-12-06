@@ -21,9 +21,9 @@ def test_every_tool_is_annotated(server_module):
     for tool in server_module.TOOLS + server_module.PROVISIONING_TOOLS:
         assert tool.annotations is not None, tool.name
         read = tool.name in server_module.READ_TOOLS
-        assert tool.annotations.readOnlyHint is read, tool.name
+        assert tool.annotations.read_only_hint is read, tool.name
         if not read:
-            assert tool.annotations.destructiveHint is not None, tool.name
+            assert tool.annotations.destructive_hint is not None, tool.name
 
 
 def test_api_read_sets_are_consistent():

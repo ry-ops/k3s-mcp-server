@@ -114,6 +114,6 @@ If that passes, the problem is in the client config. If it fails, the error tell
 | `Couldn't connect to …, so … stays active` | That kubeconfig's API server isn't reachable or its token was revoked. Nothing changed; fix the file and try again. |
 | `Metrics API not available` | `get_resource_usage` needs metrics-server. K3s ships it; on other clusters, install it. |
 | Tools don't appear | The JSON is invalid (check with `python3 -m json.tool <file>`), a path isn't absolute, or Claude Desktop wasn't fully quit. |
-| `AttributeError: 'Server' object has no attribute 'list_tools'` | An old checkout resolved `mcp` 2.x. Pull the latest code and run `uv sync`; `pyproject.toml` now pins `mcp<2`. |
+| `AttributeError: 'Server' object has no attribute 'list_tools'` | A checkout from before the MCP SDK 2.x move resolved `mcp` 2.x. Pull the latest code and run `uv sync`. |
 
 **Logs.** Claude Desktop writes one log per server: `~/Library/Logs/Claude/mcp-server-k3s.log` on macOS, `%APPDATA%\Claude\logs\` on Windows. In Claude Code, run `/mcp` to see each server's status. The server writes all its own messages to stderr, so they land in these logs.
