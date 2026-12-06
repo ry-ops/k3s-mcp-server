@@ -189,4 +189,12 @@ K3s adds these to the Kubernetes API. Today they're reachable only through `get_
 5. ~~**`destroy_cluster`**~~ Done, dry run by default. Was: run the uninstall scripts and remove both kubeconfigs, behind a dry run that
    lists what it will delete.
 6. **Distributions.** `list_distributions` already lists RKE2 and kubeadm (phase 2) and Talos
-   (phase 3) as planned.
+   (phase 3) as planned. RKE2 v1.37.3 reaches Ready in the Docker harness, so it can be built and
+   tested there; kubeadm and Talos can't be tested in it.
+7. **Test against a real cluster.** Every provisioning tool has so far been tested only in the Docker
+   harness (`tests/provisioning/`): containers on one bridge network, one CPU architecture, no real
+   disks, reboots or network faults. Run the whole lifecycle on real machines or VMs before calling it
+   ready: `plan_cluster` and `create_cluster` (one server, and three behind a registration address),
+   `add_node` and `remove_node`, `etcd_snapshot`, `rotate_certificates`, `upgrade_cluster` across a
+   minor version with workloads running (and API availability measured from outside), and
+   `destroy_cluster`. Record what differs from the harness.
