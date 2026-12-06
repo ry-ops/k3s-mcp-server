@@ -15,6 +15,7 @@ def test_every_tool_has_a_handler_or_route(server_module):
     names = [t.name for t in server_module.TOOLS + server_module.PROVISIONING_TOOLS]
     assert len(names) == len(set(names)), "tool names must be unique"
     assert set(api.API_HANDLERS) <= set(names)
+    assert set(server_module.ROUTES) == set(names), "every tool needs exactly one route"
 
 
 def test_every_tool_is_annotated(server_module):
