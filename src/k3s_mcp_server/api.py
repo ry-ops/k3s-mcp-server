@@ -1351,8 +1351,9 @@ class ApiCoverageMixin:
                 "target_namespace": spec.get("targetNamespace") or meta["namespace"],
                 "bootstrap": bool(spec.get("bootstrap")),
                 # K3s's deploy controller owns charts it installs from its manifests folder
-                "managed_by_k3s": "k3s.cattle.io" in (meta.get("annotations") or {}).get(
-                    "objectset.rio.cattle.io/owner-gvk", ""),
+                # (owner-gvk looks like "k3s.cattle.io/v1, Kind=Addon")
+                "managed_by_k3s": (meta.get("annotations") or {}).get(
+                    "objectset.rio.cattle.io/owner-gvk", "").split("/", 1)[0] == "k3s.cattle.io",
                 "install_job": {"name": job_name, "status": job_status},
                 "has_values": bool(spec.get("valuesContent") or spec.get("set")),
                 "has_config_override": (meta["namespace"], meta["name"]) in configs,
@@ -1512,7 +1513,8 @@ class ApiCoverageMixin:
     @staticmethod
     def _k3s_node_info(node) -> dict | None:
         ann, labels = node.metadata.annotations or {}, node.metadata.labels or {}
-        if not any(k.startswith("k3s.io/") for k in ann) and not any(k.startswith("k3s.io/") for k in labels):
+        # Keys K3s sets look like k3s.io/hostname; compare the prefix exactly
+        if not any(k.split("/", 1)[0] == "k3s.io" for k in [*ann, *labels]):
             return None
         try:
             args = json.loads(ann.get("k3s.io/node-args", "[]"))
