@@ -1502,18 +1502,19 @@ k3s = K3sClient()
 
 # What the client is told on connect, so a model asked to build a cluster knows
 # whether it can and why not
-PROVISIONING_TOOLS_NAMES = ["plan_cluster", "create_cluster", "add_node", "remove_node", "destroy_cluster"]
+PROVISIONING_TOOLS_NAMES = ["plan_cluster", "create_cluster", "add_node", "remove_node", "etcd_snapshot",
+                            "rotate_certificates", "destroy_cluster"]
 if PROVISIONING:
     PROVISIONING_STATUS = (
         "Cluster building is ON (K3S_PROVISIONING=true). plan_cluster, create_cluster, add_node, "
-        "remove_node and destroy_cluster run root commands over SSH with the user's key; no "
+        "remove_node, etcd_snapshot, rotate_certificates and destroy_cluster run root commands over SSH with the user's key; no "
         "kubeconfig's RBAC limits them. Always run plan_cluster first and show its steps and blockers "
-        "before calling create_cluster. Run remove_node and destroy_cluster as dry runs first, show "
+        "before calling create_cluster. Run remove_node, rotate_certificates and destroy_cluster as dry runs first, show "
         "what they would do, and get the user's go-ahead before dry_run=false."
     )
 else:
     PROVISIONING_STATUS = (
-        "Cluster building is OFF: plan_cluster, create_cluster, add_node, remove_node and destroy_cluster are not available because "
+        "Cluster building is OFF: the provisioning tools (plan_cluster, create_cluster and the day-2 tools) are not available because "
         "K3S_PROVISIONING is not set to true. They run root commands over SSH with the user's key, "
         "which no kubeconfig's RBAC can limit, so they are opt-in. If the user asks to build a "
         "cluster, tell them this and that enabling it means adding K3S_PROVISIONING=true to this "
@@ -2004,6 +2005,33 @@ PROVISIONING_TOOLS = [
         },
     ),
     Tool(
+        name="etcd_snapshot",
+        description="etcd snapshots on a cluster create_cluster built (embedded etcd), over SSH: list them, save one now, prune old ones past a retention count, or delete one. get_etcd_snapshots reads them on any K3s cluster.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Cluster name, as in list_clusters"},
+                "action": {"type": "string", "enum": ["list", "save", "prune", "delete"], "description": "Default: list"},
+                "prefix": {"type": "string", "description": "Snapshot name prefix for save and prune (default: mcp); K3s adds the node and a timestamp. prune matches every name starting with it, so 'mcp' also matches 'mcp-test-…'; K3s's scheduled 'etcd-snapshot-…' ones need prefix etcd-snapshot"},
+                "retention": {"type": "integer", "minimum": 1, "description": "prune: how many snapshots with the prefix to keep per server (default: 5)"},
+                "snapshot": {"type": "string", "description": "delete: the snapshot's name from action=list"},
+            },
+            "required": ["name"],
+        },
+    ),
+    Tool(
+        name="rotate_certificates",
+        description="Renew the K3s certificates on every node of a cluster create_cluster built: servers one at a time, then agents (stop, k3s certificate rotate, start, wait for Ready), then refresh the local admin kubeconfig. The CAs stay, so kubeconfigs keep working. Dry run by default, showing each node's soonest expiry. With one server, the API is down for its restart.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Cluster name, as in list_clusters"},
+                "dry_run": {"type": "boolean", "description": "Only show expiry dates and the plan (default: true)"},
+            },
+            "required": ["name"],
+        },
+    ),
+    Tool(
         name="destroy_cluster",
         description="Uninstall K3s from every node of a cluster built by create_cluster, then delete its kubeconfigs and record. Defaults to a dry run that lists the nodes and files; pass dry_run=false to do it. Can't be undone: confirm with the user first. Files are kept if any node fails, so it can be retried.",
         input_schema={
@@ -2036,7 +2064,7 @@ READ_TOOLS = READ_ONLY_TOOLS | {
 READ_ONLY_MODE_TOOLS = READ_TOOLS | {"use_cluster"}
 DESTRUCTIVE = DESTRUCTIVE_TOOLS | {"restart_pod", "execute_command", "apply_manifest",
                                    "delete_resource", "rollout_undo", "create_cluster", "remove_node",
-                                   "destroy_cluster"}
+                                   "etcd_snapshot", "rotate_certificates", "destroy_cluster"}
 IDEMPOTENT = IDEMPOTENT_TOOLS | {"scale_deployment", "cordon_node", "uncordon_node",
                                  "apply_manifest", "delete_resource", "use_cluster"}
 
@@ -2117,6 +2145,12 @@ async def _build_cluster(name: str, a: dict) -> Any:
     if name == "remove_node":
         return await provision.remove_node(a["name"], a["host"], KUBECONFIG_DIR, drain=_drain_with,
                                            dry_run=a.get("dry_run", True), force=a.get("force", False))
+    if name == "etcd_snapshot":
+        return await provision.etcd_snapshot(a["name"], KUBECONFIG_DIR, action=a.get("action", "list"),
+                                             prefix=a.get("prefix", "mcp"), snapshot=a.get("snapshot"),
+                                             retention=a.get("retention"))
+    if name == "rotate_certificates":
+        return await provision.rotate_certificates(a["name"], KUBECONFIG_DIR, dry_run=a.get("dry_run", True))
     if name == "destroy_cluster":
         result = await provision.destroy_cluster(
             a["name"], KUBECONFIG_DIR, dry_run=a.get("dry_run", True), nodes=a.get("nodes"),
@@ -2168,6 +2202,8 @@ ROUTES: dict[str, Any] = {
     "create_cluster": lambda a: _build_cluster("create_cluster", a),
     "add_node": lambda a: _build_cluster("add_node", a),
     "remove_node": lambda a: _build_cluster("remove_node", a),
+    "etcd_snapshot": lambda a: _build_cluster("etcd_snapshot", a),
+    "rotate_certificates": lambda a: _build_cluster("rotate_certificates", a),
     "destroy_cluster": lambda a: _build_cluster("destroy_cluster", a),
     "list_clusters": lambda a: k3s.list_clusters(),
     "use_cluster": lambda a: k3s.use_cluster(name=a["name"]),
