@@ -832,6 +832,119 @@ async def rotate_certificates(name: str, kubeconfig_dir: str, dry_run: bool = Tr
             "status": "Rotated"}
 
 
+# Day 2: upgrades --------------------------------------------------------------
+
+def _minor(version: str) -> tuple[int, int]:
+    m = re.match(r"v?(\d+)\.(\d+)", version or "")
+    if not m:
+        raise ValueError(f"Not a Kubernetes version: {version!r}")
+    return int(m.group(1)), int(m.group(2))
+
+
+def _semver(version: str) -> tuple[int, int, int, int]:
+    """v1.37.3+k3s2 -> (1, 37, 3, 2), for ordering (the "3" in "k3s" isn't a number here)."""
+    m = re.match(r"v?(\d+)\.(\d+)\.(\d+)(?:\+k3s(\d+))?", version or "")
+    if not m:
+        raise ValueError(f"Not a K3s version: {version!r}")
+    return tuple(int(g or 0) for g in m.groups())
+
+
+async def _resolve_version(version: str) -> str:
+    """An exact K3s release for a channel (stable, latest, v1.36) or an exact version."""
+    _install_env(version)
+    if re.fullmatch(r"v\d+\.\d+\.\d+\+k3s\d+", version):
+        return version
+    channels = await asyncio.to_thread(_k3s_channels)
+    if channels.get("error"):
+        raise Exception(f"Couldn't resolve the {version} channel: {channels['error']}")
+    exact = channels.get(version) or next(
+        (m["version"] for m in channels.get("supported_minors", []) if m["channel"] == version), None)
+    if not exact:
+        raise ValueError(f"No K3s channel named {version!r}; list_distributions shows them")
+    return exact
+
+
+async def upgrade_cluster(name: str, kubeconfig_dir: str, version: str, drain, dry_run: bool = True,
+                          force: bool = False) -> dict[str, Any]:
+    """
+    Upgrade every node of a cluster create_cluster built to one K3s release:
+    servers one at a time, then agents, each drained, upgraded with the installer
+    and uncordoned once it reports the new version. One minor version at a time.
+    """
+    meta, paths, api = _existing(name, kubeconfig_dir, "upgrade_cluster")
+    target = await _resolve_version(version)
+    core = client.CoreV1Api(api)
+    items = (await asyncio.to_thread(core.list_node)).items
+
+    def node_for(host: str):
+        return next((n for n in items if host in {a.address for a in n.status.addresses or []}
+                     or n.metadata.name == host), None)
+
+    plan, problems = [], []
+    for host, role in [(h, "server") for h in meta["servers"]] + [(h, "agent") for h in meta["agents"]]:
+        n = node_for(host)
+        current = n.status.node_info.kubelet_version if n is not None else None
+        if n is None:
+            problems.append(f"{host} has no Node in the cluster")
+        elif _semver(current) > _semver(target):
+            problems.append(f"{host} runs {current}, newer than {target}; downgrades aren't supported")
+        elif _minor(target)[1] - _minor(current)[1] > 1:
+            problems.append(f"{host} runs {current}: Kubernetes upgrades one minor version at a time, so "
+                            f"go to v{_minor(current)[0]}.{_minor(current)[1] + 1} first")
+        plan.append({"host": host, "role": role, "node": n.metadata.name if n is not None else None,
+                     "current": current, "upgrade": current != target})
+    todo = [p for p in plan if p["upgrade"] and p["node"]]
+    single = len(items) == 1
+    if dry_run or problems or not todo:
+        return {"name": name, "dry_run": dry_run, "target": target, "nodes": plan, "problems": problems,
+                "steps": [] if not todo else [
+                    f"For each of {', '.join(p['host'] for p in todo)} in turn (servers first): "
+                    + ("" if single else "drain it, ")
+                    + f"run the K3s installer with INSTALL_K3S_VERSION={target}, wait until it reports "
+                    "that version and is Ready" + ("" if single else ", uncordon it")],
+                "notes": ([f"{name} has one node, so it isn't drained; its pods restart with K3s and the API "
+                           "is down for about a minute"] if single else
+                          ["With one server, the API is down while it upgrades"] if len(meta["servers"]) == 1 else []),
+                "status": ("Refused: " + "; ".join(problems)) if problems else
+                          ("Nothing to do: every node runs " + target) if not todo else
+                          "Nothing changed. Call upgrade_cluster again with dry_run=false to do it."}
+
+    done = []
+    for i, p in enumerate(todo):
+        report_progress(i, len(todo), f"Upgrading {p['host']} ({p['role']}) to {target}")
+        if not single:
+            drained = await drain(api, p["node"], force)
+            if drained.get("status") != "Drained":
+                return {"name": name, "dry_run": False, "target": target, "upgraded": done, "drain": drained,
+                        "status": f"Stopped: {p['node']} didn't drain, so it's cordoned and wasn't upgraded. "
+                                  "Resolve the blockers and run upgrade_cluster again; upgraded nodes stay upgraded"}
+        started = datetime.now(timezone.utc)
+        node = SSH(p["host"], meta["ssh_user"], meta.get("ssh_key"))
+        await node.check(f"curl -sfL https://get.k3s.io | sudo env INSTALL_K3S_VERSION={target} sh -s - {p['role']}",
+                         f"upgrading K3s on {p['host']}", timeout=900)
+        deadline = asyncio.get_running_loop().time() + 300
+        while True:
+            try:
+                n = await asyncio.to_thread(core.read_node, p["node"])
+                ready = next((c for c in n.status.conditions or [] if c.type == "Ready"), None)
+                if (n.status.node_info.kubelet_version == target and ready and ready.status == "True"
+                        and ready.last_heartbeat_time and ready.last_heartbeat_time > started):
+                    break
+            except Exception:
+                pass  # the API server restarts with the server it runs on
+            if asyncio.get_running_loop().time() > deadline:
+                return {"name": name, "dry_run": False, "target": target, "upgraded": done,
+                        "status": f"Stopped: {p['node']} didn't come back Ready on {target} within 300 s; "
+                                  "it stays cordoned. Check it, then run upgrade_cluster again"}
+            await asyncio.sleep(5)
+        if not single:
+            await asyncio.to_thread(core.patch_node, p["node"], {"spec": {"unschedulable": None}})
+        done.append({"host": p["host"], "node": p["node"], "from": p["current"], "to": target})
+    meta["version"] = target
+    _write_metadata(paths["metadata"], meta)
+    return {"name": name, "dry_run": False, "target": target, "upgraded": done, "status": "Upgraded"}
+
+
 # Destroy ---------------------------------------------------------------------
 
 _UNINSTALL = ("sudo sh -c 'if [ -x /usr/local/bin/k3s-uninstall.sh ]; then /usr/local/bin/k3s-uninstall.sh "

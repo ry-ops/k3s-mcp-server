@@ -164,3 +164,24 @@ async def test_etcd_snapshot_guards(tmp_path):
     d = _cluster(tmp_path)
     with pytest.raises(ValueError, match="prefix"):
         await provision.etcd_snapshot("lab", d, action="save", prefix="x; rm -rf /")
+
+
+# Upgrades -------------------------------------------------------------------------
+
+def test_version_helpers():
+    assert provision._minor("v1.37.3+k3s1") == (1, 37)
+    assert provision._semver("v1.37.3+k3s2") > provision._semver("v1.37.3+k3s1") > provision._semver("v1.36.9+k3s1")
+    assert provision._semver("v1.37.10+k3s1") > provision._semver("v1.37.9+k3s1")
+    with pytest.raises(ValueError):
+        provision._minor("latest")
+
+
+async def test_resolve_version_keeps_exact_releases():
+    assert await provision._resolve_version("v1.37.3+k3s1") == "v1.37.3+k3s1"
+    with pytest.raises(ValueError):
+        await provision._resolve_version("v1.37; reboot")
+
+
+async def test_upgrade_needs_a_record(tmp_path):
+    with pytest.raises(Exception, match="has none"):
+        await provision.upgrade_cluster("lab", str(tmp_path), "stable", drain=_no_drain)

@@ -124,7 +124,7 @@ Writes outside the namespaces you gave `edit` come back as `403 Forbidden`. That
 - [ ] `deploy/rbac.yaml` applied, with `edit` only where you want writes
 - [ ] `~/.kube/k3s-mcp.yaml` written, mode `600`
 - [ ] `bash scripts/test-connection.sh` passes with that kubeconfig
-- [ ] Your client shows `k3s` as connected and lists 72 tools (79 with `K3S_PROVISIONING=true`)
+- [ ] Your client shows `k3s` as connected and lists 72 tools (80 with `K3S_PROVISIONING=true`)
 - [ ] A read works, and a write outside your `edit` namespaces returns `403`
 
 Stuck? See [CLIENTS.md → Troubleshooting](CLIENTS.md#troubleshooting).

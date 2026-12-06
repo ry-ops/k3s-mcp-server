@@ -184,9 +184,17 @@ K3s adds these to the Kubernetes API. Today they're reachable only through `get_
 2. ~~**`add_node` / `remove_node`**~~ Done: dry runs, version pinning, etcd member removal checked live. Was: for existing clusters. Removing one drains it, deletes the Node and
    runs `k3s-agent-uninstall.sh`.
 3. ~~**`etcd_snapshot`** (save, list, prune) and **`rotate_certificates`** over SSH.~~ Done, with delete too. See K3s item 3.
-4. **`upgrade_cluster`**: through a system-upgrade-controller Plan, or node by node over SSH with a
+4. ~~**`upgrade_cluster`**~~ Done, node by node over SSH with a drain in between (not through system-upgrade-controller). Was: through a system-upgrade-controller Plan, or node by node over SSH with a
    drain in between.
 5. ~~**`destroy_cluster`**~~ Done, dry run by default. Was: run the uninstall scripts and remove both kubeconfigs, behind a dry run that
    lists what it will delete.
 6. **Distributions.** `list_distributions` already lists RKE2 and kubeadm (phase 2) and Talos
-   (phase 3) as planned.
+   (phase 3) as planned. RKE2 v1.37.3 reaches Ready in the Docker harness, so it can be built and
+   tested there; kubeadm and Talos can't be tested in it.
+7. **Test against a real cluster.** Every provisioning tool has so far been tested only in the Docker
+   harness (`tests/provisioning/`): containers on one bridge network, one CPU architecture, no real
+   disks, reboots or network faults. Run the whole lifecycle on real machines or VMs before calling it
+   ready: `plan_cluster` and `create_cluster` (one server, and three behind a registration address),
+   `add_node` and `remove_node`, `etcd_snapshot`, `rotate_certificates`, `upgrade_cluster` across a
+   minor version with workloads running (and API availability measured from outside), and
+   `destroy_cluster`. Record what differs from the harness.

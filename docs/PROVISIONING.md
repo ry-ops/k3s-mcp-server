@@ -64,6 +64,14 @@ For clusters `create_cluster` built (they have a record), `add_node` and `remove
 
 K3s's component certificates last a year. `rotate_certificates` renews them: as a **dry run** (the default) it shows each node's soonest expiry; for real, it stops K3s on each server in turn, runs `k3s certificate rotate`, starts it and waits until the node's kubelet reports Ready again, then does the same on each agent, and finally refreshes the local admin kubeconfig. The CAs don't change, so both kubeconfigs and every node keep working. With one server, the API is down while it restarts (about 30 seconds); with three or more, it stays up.
 
+## Upgrades
+
+`upgrade_cluster` moves every node to one K3s release: pass a channel (`stable`, `v1.37`), which is resolved to one exact release for all nodes, or an exact release. As a **dry run** (the default) it shows each node's version and the plan. For real, it takes the servers one at a time, then the agents: drain the node, run the K3s installer with that release (the node's `config.yaml` stays as it is), wait until the node reports the new version with a fresh Ready heartbeat, and uncordon it.
+
+- **One minor version at a time**, as Kubernetes supports: from v1.36 to v1.37, not v1.38. Downgrades are refused.
+- **If a drain doesn't finish** (a PodDisruptionBudget, say), it stops with that node cordoned and not upgraded; the nodes already done stay upgraded. Running it again picks up where it stopped.
+- **With three or more servers** the API stays up, apart from the server that's restarting. With one, it's down while that server upgrades (about a minute). A one-node cluster isn't drained, since its pods would have nowhere to go.
+
 ## Removing a cluster
 
 `destroy_cluster` uninstalls K3s from every node (agents first, then servers) and deletes the cluster's kubeconfigs and record. It runs as a **dry run by default**, listing each node with what's installed there and the files it would delete; pass `dry_run: false` to do it. It can't be undone, so Claude is told to show you the dry run and wait for your go-ahead.
