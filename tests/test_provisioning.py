@@ -171,6 +171,7 @@ async def test_etcd_snapshot_guards(tmp_path):
 def test_version_helpers():
     assert provision._minor("v1.37.3+k3s1") == (1, 37)
     assert provision._semver("v1.37.3+k3s2") > provision._semver("v1.37.3+k3s1") > provision._semver("v1.36.9+k3s1")
+    assert provision._semver("v1.37.10+k3s1") > provision._semver("v1.37.9+k3s1")
     with pytest.raises(ValueError):
         provision._minor("latest")
 

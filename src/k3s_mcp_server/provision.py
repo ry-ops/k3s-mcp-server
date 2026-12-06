@@ -841,10 +841,12 @@ def _minor(version: str) -> tuple[int, int]:
     return int(m.group(1)), int(m.group(2))
 
 
-def _semver(version: str) -> tuple[int, ...]:
-    """v1.37.3+k3s2 -> (1, 37, 3, 2), for ordering."""
-    nums = re.findall(r"\d+", version or "")
-    return tuple(int(n) for n in nums[:4]) + (0,) * (4 - min(4, len(nums)))
+def _semver(version: str) -> tuple[int, int, int, int]:
+    """v1.37.3+k3s2 -> (1, 37, 3, 2), for ordering (the "3" in "k3s" isn't a number here)."""
+    m = re.match(r"v?(\d+)\.(\d+)\.(\d+)(?:\+k3s(\d+))?", version or "")
+    if not m:
+        raise ValueError(f"Not a K3s version: {version!r}")
+    return tuple(int(g or 0) for g in m.groups())
 
 
 async def _resolve_version(version: str) -> str:
