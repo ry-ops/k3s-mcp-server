@@ -261,7 +261,6 @@ Use absolute paths, check the config is valid JSON, and quit Claude Desktop comp
 Planned, not built yet:
 
 - [ ] **More distributions.** RKE2 and kubeadm for `create_cluster`, then Talos; highly available control planes; a teardown tool.
-- [ ] **CI.** A workflow that runs lint, the unit tests and `tests/test_integration.py` against a throwaway K3s on every pull request.
 - [ ] **Follow logs.** Stream new lines from a pod instead of returning the last *N*.
 - [ ] **MCP SDK 2.x.** Move from the 1.x low-level server, adding structured output.
 

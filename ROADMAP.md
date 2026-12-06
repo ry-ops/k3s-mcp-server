@@ -62,7 +62,7 @@ Each item says **why** it matters. Strike an item through, or move it to **Done*
 
 ## 2. Project health
 
-1. **CI.** There is no `.github/workflows`. Add one that runs `ruff`, `pytest`, and a build on pull
+1. ~~**CI.**~~ Done: `.github/workflows/ci.yml` runs lint, unit tests (Python 3.10 to 3.14, and kubernetes-client 29.0.0, the floor), an integration job against `rancher/k3s` in Docker, and a build. Action SHAs are pinned. Was: there is no `.github/workflows`. Add one that runs `ruff`, `pytest`, and a build on pull
    requests, with action SHAs pinned (the git-steer ruleset expects that).
 2. **Tests.** `tests/` has one file. Add unit tests for the formatters, `_resolve_kind`,
    `_rollout_state`, and `call_tool` routing with a faked client, and run an integration job against a

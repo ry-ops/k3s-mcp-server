@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      # server.py and provision.py still carry older findings (ROADMAP, Fixes 10);
+      # the newer code is held at zero
+      - run: uv run --locked ruff check src/k3s_mcp_server/api.py tests
+
+  test:
+    name: test (python ${{ matrix.python }}, kubernetes ${{ matrix.kubernetes }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {python: "3.10", kubernetes: locked}
+          - {python: "3.12", kubernetes: locked}
+          - {python: "3.14", kubernetes: locked}
+          # The floor in pyproject.toml; 36 renamed attributes (#22) and 37 changed ApiClient
+          - {python: "3.10", kubernetes: "29.0.0"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Unit tests
+        env:
+          WITH: ${{ matrix.kubernetes != 'locked' && format('--with=kubernetes=={0}', matrix.kubernetes) || '' }}
+        run: uv run --locked $WITH pytest -q
+
+  integration:
+    name: integration (K3s, kubernetes ${{ matrix.kubernetes }})
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        kubernetes: [locked, "29.0.0"]
+    env:
+      K3S_IMAGE: rancher/k3s:v1.34.1-k3s1
+      K3S_MCP_TEST_KUBECONFIG: ${{ github.workspace }}/k3s.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Start K3s
+        run: |
+          docker run -d --privileged --name k3s -p 6443:6443 "$K3S_IMAGE" server --cluster-init
+          for i in $(seq 1 90); do
+            docker exec k3s kubectl get --raw /apis/metrics.k8s.io/v1beta1/nodes >/dev/null 2>&1 && break
+            sleep 2
+          done
+          docker exec k3s kubectl wait --for=condition=Ready node --all --timeout=120s
+          docker exec k3s cat /etc/rancher/k3s/k3s.yaml > "$K3S_MCP_TEST_KUBECONFIG"
+          chmod 600 "$K3S_MCP_TEST_KUBECONFIG"
+      - name: Integration tests
+        env:
+          WITH: ${{ matrix.kubernetes != 'locked' && format('--with=kubernetes=={0}', matrix.kubernetes) || '' }}
+        run: uv run --locked $WITH pytest -q --no-cov tests/test_integration.py
+      - name: K3s logs on failure
+        if: failure()
+        run: docker logs k3s 2>&1 | tail -100
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv build
