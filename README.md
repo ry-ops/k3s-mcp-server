@@ -112,6 +112,26 @@
 
 <a id="safety"></a>
 
+### Resources and prompts
+
+Clients that support them can attach cluster state as context, or start from a prompt, without asking for a tool first. Each resource is backed by a read tool, so the same RBAC, redaction and caps apply.
+
+| Resource | What it holds |
+|---|---|
+| `k3s://cluster/info` | Version, platform, node and namespace counts |
+| `k3s://cluster/health` | API server checks, node conditions and problem pods |
+| `k3s://cluster/nodes` | Every node, as `get_nodes` returns it |
+| `k3s://cluster/namespaces` | Every namespace |
+| `k3s://cluster/api-resources` | Every kind the cluster serves |
+| `k3s://namespaces/{namespace}/pods/{name}` | One pod, as `describe_pod` returns it |
+| `k3s://namespaces/{namespace}/events` | The 50 newest events in a namespace |
+
+| Prompt | Arguments | What it does |
+|---|---|---|
+| `diagnose_pod` | `name`, `namespace` | Why a pod is failing, pending or restarting, and the fix |
+| `check_rollout` | `name`, `namespace`, `kind` | Whether a rollout is healthy, and whether an undo would help |
+| `namespace_changes` | `namespace` | What changed recently, newest first |
+
 ## 🔒 Safety
 
 The server can do whatever the **kubeconfig** it uses is allowed to do, and 21 tools change things, including running commands inside containers and draining nodes. So don't hand it cluster-admin. Every tool carries MCP annotations (`readOnlyHint`, `destructiveHint`) so clients can tell reads from writes, and `K3S_READ_ONLY=true` hides the writing tools altogether. [`deploy/rbac.yaml`](deploy/rbac.yaml) sets up a service account that can:
@@ -273,6 +293,7 @@ src/k3s_mcp_server/api.py         permissions, drain, patch, diffs, discovery, h
 tests/                            unit tests, and an integration smoke test for a real cluster
 src/k3s_mcp_server/provision.py   cluster building over SSH: plan_cluster, create_cluster
 src/k3s_mcp_server/schemas.py     output schemas for structured results
+src/k3s_mcp_server/resources.py   MCP resources and prompts
 docs/                             QUICKSTART, CLIENTS, PROVISIONING and ARCHITECTURE guides, and the animations on this page
 scripts/                          setup.sh and test-connection.sh
 deploy/rbac.yaml                  a least-privilege service account for the server

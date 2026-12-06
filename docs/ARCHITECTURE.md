@@ -65,6 +65,7 @@ sequenceDiagram
 - `apply_manifest` reports each document separately: `created`, `configured`, `unchanged`, or the API server's error message. One failing document doesn't stop the rest.
 - Any other exception, whether an API error, unsupported kind or bad YAML, becomes an MCP error result: `isError: true` with the text `Error executing <tool>: <message>`, with the API server's message (for example `deployments.apps is forbidden: User … cannot delete …`). Arguments that don't match a tool's input schema are rejected the same way before the tool runs.
 - When a result was cut, a `note:` line follows it: list calls read at most 1,000 objects (`get_pods` 500 by default), and `get_events` sorts the first 2,000 it reads.
+- **Resources and prompts** (`resources.py`): five resources (`k3s://cluster/info`, `health`, `nodes`, `namespaces`, `api-resources`) and two templates (`k3s://namespaces/{namespace}/pods/{name}`, `.../events`). Each resource maps to a read tool and runs through `call_tool`, so read-only mode, RBAC, redaction and caps apply; a failure is a JSON-RPC error, since resources have no `isError`, and notes are folded into the JSON as `notes`. Three prompts (`diagnose_pod`, `check_rollout`, `namespace_changes`) give the model a tool-by-tool plan; a test checks that every tool they name exists.
 - Long calls send MCP progress notifications when the client asks for them (a `progressToken`): `rollout_status` with `wait_seconds`, `wait_for`, `drain_node` (pods evicted out of the total, then pods still terminating) and `create_cluster` (six steps). Tools call `api.report_progress`, which hops from the worker thread back to the server's loop; the last updates are flushed before the result is sent.
 - Each call runs on a worker thread with its own event loop (`asyncio.to_thread`), because the Kubernetes client is synchronous; the stdio loop stays free for pings, cancellations and other calls. `provision.py`'s tools are asyncio-native and stay on the main loop.
 
@@ -159,6 +160,7 @@ These are properties of the current code, not of Kubernetes:
 src/k3s_mcp_server/server.py   K3sClient, the core tool definitions, router, entry points
 src/k3s_mcp_server/api.py      ApiCoverageMixin and the tools added in 1.7.0 (API_TOOLS, API_HANDLERS)
 src/k3s_mcp_server/schemas.py  output schemas and the structured-result shape
+src/k3s_mcp_server/resources.py  MCP resources and prompts
 src/k3s_mcp_server/__init__.py package metadata (__version__)
 deploy/rbac.yaml               least-privilege service account for the server
 deploy/rbac-node-ops.yaml      optional ClusterRole for cordon_node and uncordon_node
