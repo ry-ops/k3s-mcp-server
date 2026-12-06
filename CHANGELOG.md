@@ -16,6 +16,8 @@ each one has a [GitHub release](https://github.com/ry-ops/k3s-mcp-server/release
   as a dry run by default, and refuses the only server or the one the kubeconfigs point at.
 - **`etcd_snapshot`** (list, save, prune, delete) and **`rotate_certificates`** (servers one at a time, then
   agents; refreshes the local admin kubeconfig; dry run by default) for clusters `create_cluster` built.
+- **`upgrade_cluster`**: servers one at a time, then agents, each drained, upgraded with the installer and
+  uncordoned once it reports the new version; one minor version at a time; dry run by default.
 - **A provisioning test harness** (`tests/provisioning/`): SSH "machines" in Docker.
 - **Following logs.** `get_logs` takes `follow_seconds` (up to 120) to wait for new lines from one pod,
   with progress as they arrive, and `since_time` to continue from the timestamp the last call's note

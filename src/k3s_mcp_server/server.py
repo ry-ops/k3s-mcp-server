@@ -1503,13 +1503,13 @@ k3s = K3sClient()
 # What the client is told on connect, so a model asked to build a cluster knows
 # whether it can and why not
 PROVISIONING_TOOLS_NAMES = ["plan_cluster", "create_cluster", "add_node", "remove_node", "etcd_snapshot",
-                            "rotate_certificates", "destroy_cluster"]
+                            "rotate_certificates", "upgrade_cluster", "destroy_cluster"]
 if PROVISIONING:
     PROVISIONING_STATUS = (
         "Cluster building is ON (K3S_PROVISIONING=true). plan_cluster, create_cluster, add_node, "
-        "remove_node, etcd_snapshot, rotate_certificates and destroy_cluster run root commands over SSH with the user's key; no "
+        "remove_node, etcd_snapshot, rotate_certificates, upgrade_cluster and destroy_cluster run root commands over SSH with the user's key; no "
         "kubeconfig's RBAC limits them. Always run plan_cluster first and show its steps and blockers "
-        "before calling create_cluster. Run remove_node, rotate_certificates and destroy_cluster as dry runs first, show "
+        "before calling create_cluster. Run remove_node, rotate_certificates, upgrade_cluster and destroy_cluster as dry runs first, show "
         "what they would do, and get the user's go-ahead before dry_run=false."
     )
 else:
@@ -2032,6 +2032,20 @@ PROVISIONING_TOOLS = [
         },
     ),
     Tool(
+        name="upgrade_cluster",
+        description="Upgrade every node of a cluster create_cluster built to one K3s release, over SSH: servers one at a time, then agents; each is drained, upgraded with the installer, and uncordoned once it reports the new version and is Ready. One minor version at a time; no downgrades. Dry run by default, showing each node's version. A drain that doesn't finish stops it with that node cordoned.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Cluster name, as in list_clusters"},
+                "version": {"type": "string", "description": "K3s channel (stable, latest, v1.37) or exact release (v1.37.3+k3s1); a channel is resolved to one release for every node"},
+                "dry_run": {"type": "boolean", "description": "Only show versions and the plan (default: true)"},
+                "force": {"type": "boolean", "description": "Drains also delete pods no controller manages (default: false)"},
+            },
+            "required": ["name", "version"],
+        },
+    ),
+    Tool(
         name="destroy_cluster",
         description="Uninstall K3s from every node of a cluster built by create_cluster, then delete its kubeconfigs and record. Defaults to a dry run that lists the nodes and files; pass dry_run=false to do it. Can't be undone: confirm with the user first. Files are kept if any node fails, so it can be retried.",
         input_schema={
@@ -2064,7 +2078,7 @@ READ_TOOLS = READ_ONLY_TOOLS | {
 READ_ONLY_MODE_TOOLS = READ_TOOLS | {"use_cluster"}
 DESTRUCTIVE = DESTRUCTIVE_TOOLS | {"restart_pod", "execute_command", "apply_manifest",
                                    "delete_resource", "rollout_undo", "create_cluster", "remove_node",
-                                   "etcd_snapshot", "rotate_certificates", "destroy_cluster"}
+                                   "etcd_snapshot", "rotate_certificates", "upgrade_cluster", "destroy_cluster"}
 IDEMPOTENT = IDEMPOTENT_TOOLS | {"scale_deployment", "cordon_node", "uncordon_node",
                                  "apply_manifest", "delete_resource", "use_cluster"}
 
@@ -2151,6 +2165,9 @@ async def _build_cluster(name: str, a: dict) -> Any:
                                              retention=a.get("retention"))
     if name == "rotate_certificates":
         return await provision.rotate_certificates(a["name"], KUBECONFIG_DIR, dry_run=a.get("dry_run", True))
+    if name == "upgrade_cluster":
+        return await provision.upgrade_cluster(a["name"], KUBECONFIG_DIR, a["version"], drain=_drain_with,
+                                               dry_run=a.get("dry_run", True), force=a.get("force", False))
     if name == "destroy_cluster":
         result = await provision.destroy_cluster(
             a["name"], KUBECONFIG_DIR, dry_run=a.get("dry_run", True), nodes=a.get("nodes"),
@@ -2204,6 +2221,7 @@ ROUTES: dict[str, Any] = {
     "remove_node": lambda a: _build_cluster("remove_node", a),
     "etcd_snapshot": lambda a: _build_cluster("etcd_snapshot", a),
     "rotate_certificates": lambda a: _build_cluster("rotate_certificates", a),
+    "upgrade_cluster": lambda a: _build_cluster("upgrade_cluster", a),
     "destroy_cluster": lambda a: _build_cluster("destroy_cluster", a),
     "list_clusters": lambda a: k3s.list_clusters(),
     "use_cluster": lambda a: k3s.use_cluster(name=a["name"]),
