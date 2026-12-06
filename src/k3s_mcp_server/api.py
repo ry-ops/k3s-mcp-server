@@ -14,6 +14,7 @@ import asyncio
 import json
 import os
 import re
+import time
 from collections import Counter
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -159,6 +160,16 @@ _PATCH_TYPES = {
 _TAINT_EFFECTS = ("NoSchedule", "PreferNoSchedule", "NoExecute")
 _SENSITIVE_ARG_WORDS = ("token", "password", "secret", "datastore-endpoint", "key")
 _MAX_LOG_PODS = 10
+
+
+def _log_time_ns(text: str | None) -> int | None:
+    """An RFC 3339 time as nanoseconds since the epoch, keeping all 9 fractional digits."""
+    m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)", (text or "").strip())
+    if not m:
+        return None
+    zone = "+00:00" if m.group(3) == "Z" else m.group(3)
+    seconds = datetime.fromisoformat(m.group(1) + zone).timestamp()
+    return int(seconds) * 1_000_000_000 + int((m.group(2) or "0").ljust(9, "0"))
 
 
 def _first_sentence(text: str | None, limit: int = 200) -> str | None:
@@ -892,12 +903,19 @@ class ApiCoverageMixin:
                        container: str | None = None, tail_lines: int = 100,
                        previous: bool = False, since_seconds: int | None = None,
                        timestamps: bool = False, labels: str | None = None,
-                       workload: str | None = None, limit_bytes: int | None = None) -> str:
+                       workload: str | None = None, limit_bytes: int | None = None,
+                       follow_seconds: int | None = None, since_time: str | None = None) -> str:
         """Logs from one pod, or from every pod a label selector or workload matches."""
         tail = max(1, min(int(tail_lines or 100), 5000))
         limit = max(1024, min(int(limit_bytes or 200_000), 2_000_000))
         opts = {"tail_lines": tail, "previous": previous, "limit_bytes": limit,
                 "timestamps": timestamps or None, "since_seconds": since_seconds or None}
+        if follow_seconds or since_time:
+            if not pod_name or labels or workload:
+                raise Exception("follow_seconds and since_time read one pod; give pod_name "
+                                "(get_pods with the workload's labels lists them)")
+            return await self._follow_logs(pod_name, namespace, container, opts, limit, timestamps,
+                                           follow_seconds or 0, since_time)
 
         def read(pod: str, c: str | None) -> str:
             text = self.core_v1.read_namespaced_pod_log(name=pod, namespace=namespace,
@@ -931,6 +949,74 @@ class ApiCoverageMixin:
         if len(pods) > _MAX_LOG_PODS:
             parts.append(f"… {len(pods) - _MAX_LOG_PODS} more pods match {selector}; narrow the selector")
         return "\n\n".join(parts)
+
+    async def _follow_logs(self, pod: str, namespace: str, container: str | None, opts: dict,
+                           limit: int, timestamps: bool, follow_seconds: int, since_time: str | None) -> str:
+        """
+        Lines newer than since_time, then any that arrive within follow_seconds.
+
+        MCP can't stream a result, so this waits and returns what arrived, sending
+        progress as lines come in. The last note gives the newest line's timestamp;
+        passing it back as since_time continues without repeats. Timestamps are
+        compared in nanoseconds, since the API sends RFC 3339 with up to 9 digits.
+        """
+        cursor = _log_time_ns(since_time) if since_time else None
+        if since_time and cursor is None:
+            raise Exception(f"since_time must be an RFC 3339 time, such as 2026-12-06T22:20:34.857Z, "
+                            f"not {since_time!r}")
+        loop = asyncio.get_running_loop()
+        lines: list[tuple[str, str]] = []   # (timestamp, line)
+        size = 0
+
+        def fetch(after: int | None) -> list[tuple[str, str]]:
+            o = {**opts, "timestamps": True}
+            if after is not None:
+                # Everything after the cursor, not the last tail_lines of it, so a busy
+                # pod loses nothing between polls. The API filters by whole seconds;
+                # the overlap is trimmed below.
+                age = time.time() - after / 1e9
+                o["since_seconds"] = max(1, int(age) + 2)
+                o["tail_lines"] = None
+            try:
+                text = self.core_v1.read_namespaced_pod_log(name=pod, namespace=namespace, container=container, **o)
+            except ApiException as e:
+                raise Exception(f"Failed to get logs for pod {pod}: {self._api_error_message(e)}") from None
+            out = []
+            for raw in text.splitlines():
+                ts, _, line = raw.partition(" ")
+                t = _log_time_ns(ts)
+                if t is None or (after is not None and t <= after):
+                    continue
+                out.append((ts, line))
+            return out
+
+        def take(new: list[tuple[str, str]]) -> None:
+            nonlocal size, cursor
+            for ts, line in new:
+                if size >= limit:
+                    return
+                lines.append((ts, line))
+                size += len(line) + 1
+            if lines:
+                cursor = _log_time_ns(lines[-1][0])
+
+        take(fetch(cursor))
+        deadline = loop.time() + max(0, min(int(follow_seconds), 120))
+        while loop.time() < deadline and size < limit:
+            await asyncio.sleep(min(2, max(0.1, deadline - loop.time())))
+            new = fetch(cursor)
+            if new:
+                take(new)
+                report_progress(len(lines), None, new[-1][1][:200])
+        if size >= limit:
+            add_note(f"Stopped at {limit} bytes; raise limit_bytes, or continue with since_time")
+        if lines:
+            add_note(f"Newest line at {lines[-1][0]}; pass since_time={lines[-1][0]} for only newer lines")
+        elif since_time:
+            add_note(f"No lines after {since_time}; pass the same since_time to try again")
+        if not lines:
+            return "(no new log lines)"
+        return "\n".join(f"{ts} {line}" if timestamps else line for ts, line in lines)
 
     # Discovery and health --------------------------------------------------------
 

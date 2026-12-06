@@ -6,6 +6,9 @@ each one has a [GitHub release](https://github.com/ry-ops/k3s-mcp-server/release
 ## Unreleased
 
 ### Added
+- **Following logs.** `get_logs` takes `follow_seconds` (up to 120) to wait for new lines from one pod,
+  with progress as they arrive, and `since_time` to continue from the timestamp the last call's note
+  gave. Lines are matched by their nanosecond timestamps, so nothing repeats or goes missing.
 - **MCP resources and prompts.** Resources `k3s://cluster/info`, `health`, `nodes`, `namespaces` and
   `api-resources`, and templates for a pod's details and a namespace's events, each backed by a read
   tool. Prompts `diagnose_pod`, `check_rollout` and `namespace_changes`.
@@ -14,6 +17,8 @@ each one has a [GitHub release](https://github.com/ry-ops/k3s-mcp-server/release
   `create_cluster` (each of its six steps).
 
 ### Changed
+- QUICKSTART's "What it can't do" no longer lists node drains and StatefulSet/DaemonSet rollbacks,
+  which 1.7.0 added.
 - Tool calls are routed through a table (`ROUTES`) instead of a 40-branch `if/elif` chain; a test
   requires exactly one route per tool. No change in behaviour.
 

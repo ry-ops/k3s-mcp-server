@@ -72,7 +72,7 @@
 | 👀 | `get_pvcs` | Volume claims with status, size, storage class and bound volume |
 | 👀 | `get_nodes` | Nodes with roles, Ready and pressure conditions, versions, OS and capacity |
 | 👀 | `get_namespaces` | All namespaces |
-| 👀 | `get_logs` | A pod's logs, or every pod a label selector or workload (`deployment/web`, `job/backup`) matches; since a time, with timestamps, or from the previous (crashed) container |
+| 👀 | `get_logs` | A pod's logs, or every pod a label selector or workload (`deployment/web`, `job/backup`) matches; since a time, with timestamps, or from the previous (crashed) container. For one pod, `follow_seconds` waits for new lines and `since_time` picks up where the last call stopped |
 | 👀 | `get_events` | Events, newest first, filtered by namespace, object, kind or `Warning` |
 | 👀 | `describe_pod` | A pod's conditions, container states, restarts, last exit code and reason, resources and recent events (no environment variables) |
 | 👀 | `get_resource_usage` | CPU and memory for pods or nodes from metrics-server, nodes as a percent of allocatable |
@@ -283,7 +283,6 @@ Use absolute paths, check the config is valid JSON, and quit Claude Desktop comp
 Planned, not built yet:
 
 - [ ] **More distributions.** RKE2 and kubeadm for `create_cluster`, then Talos; highly available control planes; a teardown tool.
-- [ ] **Follow logs.** Stream new lines from a pod instead of returning the last *N*.
 
 ## 🧱 Project layout
 

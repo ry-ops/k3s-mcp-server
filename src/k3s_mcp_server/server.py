@@ -1776,7 +1776,7 @@ TOOLS = [
     ),
     Tool(
         name="get_logs",
-        description="Get logs from one pod, or from every pod a label selector or workload (deployment/web, job/backup) matches, like kubectl logs -l. Output is capped by tail_lines and limit_bytes.",
+        description="Get logs from one pod, or from every pod a label selector or workload (deployment/web, job/backup) matches, like kubectl logs -l. Output is capped by tail_lines and limit_bytes. For one pod, follow_seconds waits for new lines (like kubectl logs -f, for a while), and since_time continues from the timestamp the last call's note gave, without repeats.",
         input_schema={
             "type": "object",
             "properties": {
@@ -1792,7 +1792,9 @@ TOOLS = [
                 "previous": {
                     "type": "boolean",
                     "description": "Logs from the previous container instance, e.g. after a crash (default: false)"
-                }
+                },
+                "follow_seconds": {"type": "integer", "minimum": 0, "maximum": 120, "description": "One pod only: also wait this long for new lines and return them too (max: 120)"},
+                "since_time": {"type": "string", "description": "One pod only: just the lines after this RFC 3339 time, e.g. the one the previous call's note gave"}
             }
         },
     ),
@@ -2102,7 +2104,8 @@ ROUTES: dict[str, Any] = {
         pod_name=a.get("pod_name"), namespace=_ns(a), container=a.get("container"),
         tail_lines=a.get("tail_lines", 100), previous=a.get("previous", False),
         since_seconds=a.get("since_seconds"), timestamps=a.get("timestamps", False),
-        labels=a.get("labels"), workload=a.get("workload"), limit_bytes=a.get("limit_bytes")),
+        labels=a.get("labels"), workload=a.get("workload"), limit_bytes=a.get("limit_bytes"),
+        follow_seconds=a.get("follow_seconds"), since_time=a.get("since_time")),
     "get_events": lambda a: k3s.get_events(
         namespace=a.get("namespace"), name=a.get("name"), kind=a.get("kind"),
         event_type=a.get("type"), limit=a.get("limit", 50)),

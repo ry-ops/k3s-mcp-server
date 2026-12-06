@@ -108,7 +108,7 @@ sequenceDiagram
 | `cordon_node` / `uncordon_node` | `patch_node` setting `spec.unschedulable` | `patch nodes` (cluster-scoped; only from [`deploy/rbac-node-ops.yaml`](../deploy/rbac-node-ops.yaml)) |
 | `taint_node` | `read_node`, then a merge patch of `spec.taints` guarded by `resourceVersion` | `get`, `patch nodes` (node-ops) |
 | `drain_node` | `list_pod_for_all_namespaces` by `spec.nodeName`; mirror and DaemonSet pods skipped; refuses before any change if a pod has no controller or uses emptyDir (unless `force` / `delete_emptydir_data`). Then cordon and `create_namespaced_pod_eviction` per pod, retrying 429 (PodDisruptionBudget) every 5 s until `timeout_seconds`, and waits for the pods to go. `dry_run` sends evictions with `dryRun=All` and doesn't cordon. | `list pods`, `patch nodes`, `create pods/eviction` (node-ops) |
-| `get_logs` | `read_namespaced_pod_log` with `tail_lines` (default 100, max 5000), `limit_bytes` (default 200 KB), `since_seconds`, `timestamps`, `previous`. With `labels` or `workload`, `list_namespaced_pod` by that selector (a workload's `spec.selector`), then up to 10 pods | `get pods/log`, `list pods` |
+| `get_logs` | `read_namespaced_pod_log` with `tail_lines` (default 100, max 5000), `limit_bytes` (default 200 KB), `since_seconds`, `timestamps`, `previous`. For one pod, `follow_seconds` (max 120) polls every 2 s for new lines and `since_time` returns only lines after a time; both read with timestamps, compare them in nanoseconds so nothing repeats or goes missing, ignore `tail_lines` after the cursor, and end with a note giving the newest line's time. With `labels` or `workload`, `list_namespaced_pod` by that selector (a workload's `spec.selector`), then up to 10 pods | `get pods/log`, `list pods` |
 | `rollout_history` / `rollout_undo` for StatefulSets and DaemonSets | `list_namespaced_controller_revision` by the workload's selector, kept if owned by it; undo sends the revision's `data` as a strategic merge patch, like kubectl | `list controllerrevisions.apps`, `patch` on that kind |
 | `rollout_pause` / `rollout_resume` | Patch `spec.paused` on a Deployment | `patch deployments.apps` |
 | `scale` | Discovery, then `GET` and merge `PATCH` on the kind's `/scale` subresource | `get`, `patch` on `<kind>/scale` |
@@ -148,7 +148,7 @@ The server holds no secrets of its own and adds no permission checks beyond the 
 These are properties of the current code, not of Kubernetes:
 
 - **`apply_manifest` needs a name.** Server-side apply addresses objects by name, so `generateName` isn't supported.
-- **No log following.** `get_logs` returns the last *N* lines (or those since a time), from up to 10 pods.
+- **Log following is bounded.** MCP can't stream a tool result, so `follow_seconds` waits at most 120 s and returns what arrived (with progress as lines come in); `since_time` continues from there. Following works on one pod at a time.
 - **Building is K3s-only, single control plane, with no teardown tool.** See [PROVISIONING.md](PROVISIONING.md#limits-in-this-release).
 - **`drain_node` holds the call.** It retries evictions blocked by a PodDisruptionBudget for up to `timeout_seconds` (max 600), then reports what's left; the node stays cordoned.
 - **Usage needs metrics-server.** K3s bundles it; on other clusters `get_resource_usage` returns *Metrics API not available* until it's installed.
