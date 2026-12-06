@@ -1,0 +1,16 @@
+# A disposable "machine" for testing provisioning over SSH: systemd, sshd, and
+# an ubuntu user with passwordless sudo, like a fresh cloud VM. Run privileged,
+# as kind runs its nodes; see tests/provisioning/README.md.
+FROM ubuntu:24.04
+ENV container=docker
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      systemd systemd-sysv dbus openssh-server sudo curl ca-certificates iptables iproute2 kmod \
+ && rm -rf /var/lib/apt/lists/* \
+ && echo 'ubuntu ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/ubuntu && chmod 440 /etc/sudoers.d/ubuntu \
+ && mkdir -p /home/ubuntu/.ssh && chmod 700 /home/ubuntu/.ssh && chown -R ubuntu:ubuntu /home/ubuntu/.ssh \
+ && systemctl enable ssh \
+ && systemctl mask systemd-logind.service getty.target console-getty.service
+COPY --chmod=755 node-start.sh /usr/local/bin/node-start
+STOPSIGNAL SIGRTMIN+3
+ENTRYPOINT ["/usr/local/bin/node-start"]

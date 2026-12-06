@@ -1,0 +1,6 @@
+# Runs k3s-mcp-server's provisioning code on the same network as the nodes.
+FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends openssh-client \
+ && rm -rf /var/lib/apt/lists/* && pip install --no-cache-dir uv
+ENV UV_PROJECT_ENVIRONMENT=/venv UV_LINK_MODE=copy
+WORKDIR /repo

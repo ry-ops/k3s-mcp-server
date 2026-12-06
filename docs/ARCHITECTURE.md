@@ -22,7 +22,7 @@ flowchart LR
 
 | Piece | What it does |
 |---|---|
-| **MCP server** | The lowlevel `mcp.server.Server` from the MCP Python SDK 2.x, with `on_list_tools` and `on_call_tool` handlers. `list_tools` returns 72 tool definitions, or 74 with `K3S_PROVISIONING=true`, with JSON Schemas and MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`). With `K3S_READ_ONLY=true` it lists only the reading tools, and `call_tool` refuses the others. `on_call_tool` checks the arguments against the tool's input schema (the 2.x lowlevel server no longer does), then `call_tool` hands the call to the router. It runs over stdio until the client closes the pipe. |
+| **MCP server** | The lowlevel `mcp.server.Server` from the MCP Python SDK 2.x, with `on_list_tools` and `on_call_tool` handlers. `list_tools` returns 72 tool definitions, or 75 with `K3S_PROVISIONING=true`, with JSON Schemas and MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`). With `K3S_READ_ONLY=true` it lists only the reading tools, and `call_tool` refuses the others. `on_call_tool` checks the arguments against the tool's input schema (the 2.x lowlevel server no longer does), then `call_tool` hands the call to the router. It runs over stdio until the client closes the pipe. |
 | **Tool router** | `call_tool` fills in the default namespace and checks read-only mode, then looks the tool up in `ROUTES`, a table of tool name to handler (the `api.py` tools come in from `API_HANDLERS`), and formats the result. A test fails unless every tool has exactly one route. |
 | **`K3sClient`** | Loads the kubeconfig once and holds the API clients. It inherits `ApiCoverageMixin` from `api.py`, which holds the tools added in 1.7.0 and registers them in `API_TOOLS` and `API_HANDLERS`, which `ROUTES` includes. The tools use `CoreV1Api`, `AppsV1Api`, `BatchV1Api`, `NetworkingV1Api`, `CustomObjectsApi` for metrics, and a `DynamicClient` for `apply_manifest`, `get_resource` and `delete_resource`, which is created on first use because it runs API discovery. Each method is a thin wrapper over one or two API calls that trims the response down to the fields worth reading. |
 | **Kubernetes API** | Does all the real work, including authentication and authorization. The server never checks permissions itself. |
@@ -97,7 +97,8 @@ sequenceDiagram
 | `list_distributions` | No cluster call: reads K3s's release channels from `update.k3s.io` | none |
 | `cluster_status` | `list_node` + `VersionApi.get_code` with the cluster's scoped kubeconfig, without switching | `list nodes` |
 | `plan_cluster` | No cluster call: one SSH command per node (`ssh -o BatchMode=yes`) reading CPUs, RAM, OS, hostname, `sudo -n`, `curl`, an existing K3s, and HTTPS to `get.k3s.io` | SSH as the user (outside RBAC) |
-| `create_cluster` | Over SSH: write `/etc/rancher/k3s/config.yaml` from stdin (mode 600), run the K3s installer as server, then agents in parallel; read the admin kubeconfig. Then with that kubeconfig: wait for nodes Ready and CoreDNS, server-side apply the `deploy/rbac.yaml` objects, read the service account token, and write both kubeconfigs (mode 600) | root over SSH, then cluster-admin on the new cluster |
+| `create_cluster` | Over SSH: write `/etc/rancher/k3s/config.yaml` from stdin (mode 600), run the K3s installer on the first server (`cluster-init` for embedded etcd), then on further servers one at a time, then agents in parallel; read the admin kubeconfig. Then with that kubeconfig: wait for nodes Ready and CoreDNS, server-side apply the `deploy/rbac.yaml` objects, read the service account token, write both kubeconfigs (mode 600) and `<name>.cluster.json` (hosts and roles, no secrets) | root over SSH, then cluster-admin on the new cluster |
+| `destroy_cluster` | Over SSH: find `k3s-uninstall.sh` or `k3s-agent-uninstall.sh` on each node (the dry run stops here), run them agents first, then delete the kubeconfigs and record if every node succeeded | root over SSH |
 | `use_cluster` | `new_client_from_config` for that file, then `VersionApi.get_code` to check it; only on success are the API clients swapped | whatever the new file's identity has |
 | `scale_deployment` | `patch_namespaced_deployment_scale` | `patch deployments.apps/scale` |
 | `restart_pod` | `delete_namespaced_pod`; the owning controller re-creates it | `delete pods` |
@@ -141,7 +142,7 @@ The server holds no secrets of its own and adds no permission checks beyond the 
 - Give the server a scoped service account, not cluster-admin. See the README's [Safety](../README.md#safety) section.
 - Keep tool approval on in your MCP client, so a person sees each write before it runs.
 - The kubeconfig holds a bearer token. Keep it at mode `600`; deleting the `k3s-mcp-token` Secret revokes it.
-- **The one exception to RBAC as the boundary is cluster building.** `plan_cluster` and `create_cluster` act over SSH with your key and `sudo`, so no kubeconfig limits them. They're absent unless `K3S_PROVISIONING=true`, and the SSH user and hosts you allow are the boundary. Join tokens and kubeconfigs are written to disk, never returned.
+- **The one exception to RBAC as the boundary is cluster building.** `plan_cluster`, `create_cluster` and `destroy_cluster` act over SSH with your key and `sudo`, so no kubeconfig limits them. They're absent unless `K3S_PROVISIONING=true`, and the SSH user and hosts you allow are the boundary. Join tokens and kubeconfigs are written to disk, never returned.
 
 ## Known limits
 

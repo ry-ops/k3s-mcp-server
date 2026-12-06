@@ -179,14 +179,14 @@ K3s adds these to the Kubernetes API. Today they're reachable only through `get_
 
 ## 6. Provisioning (`K3S_PROVISIONING`)
 
-1. **High-availability control planes.** `create_cluster` builds one server. Add `--cluster-init`
+1. ~~**High-availability control planes.**~~ Done: `servers`, `datastore` and `registration_address` on `create_cluster`. Was: `create_cluster` builds one server. Add `--cluster-init`
    with three or more servers on embedded etcd, and a fixed registration address.
 2. **`add_node` / `remove_node`** for existing clusters. Removing one drains it, deletes the Node and
    runs `k3s-agent-uninstall.sh`.
 3. **`etcd_snapshot`** (save, list, prune) and **`rotate_certificates`** over SSH. See K3s item 3.
 4. **`upgrade_cluster`**: through a system-upgrade-controller Plan, or node by node over SSH with a
    drain in between.
-5. **`destroy_cluster`**: run the uninstall scripts and remove both kubeconfigs, behind a dry run that
+5. ~~**`destroy_cluster`**~~ Done, dry run by default. Was: run the uninstall scripts and remove both kubeconfigs, behind a dry run that
    lists what it will delete.
 6. **Distributions.** `list_distributions` already lists RKE2 and kubeadm (phase 2) and Talos
    (phase 3) as planned.
