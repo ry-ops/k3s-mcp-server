@@ -30,7 +30,7 @@ flowchart LR
 ## Startup
 
 1. The client runs `uv --directory <repo> run k3s-mcp-server`. That console script calls `run()`, which runs the async `main()`.
-2. Importing the module creates the single `K3sClient`, which loads `$KUBECONFIG` (default `~/.kube/config`) into its own `ApiClient`. A missing or unreadable file prints an error to stderr and **exits**. Every API client (core, apps, batch, networking, custom objects, dynamic, version) is built from that one `ApiClient`, so `use_cluster` can swap them all at once. Nothing is reported over MCP, so check the client's log.
+2. Importing the module creates the single `K3sClient`, which loads `$KUBECONFIG` (default `~/.kube/config`) into its own `ApiClient`. A missing or unreadable file doesn't stop the server: it prints the error to stderr, starts anyway, puts the problem at the front of its MCP `instructions`, and answers each cluster tool with a tool error naming it. `list_clusters` and `use_cluster` still work, so the model can switch to a cluster that does load. Every API client (core, apps, batch, networking, custom objects, dynamic, version) is built from that one `ApiClient`, so `use_cluster` can swap them all at once. Each `ApiClient` gets a default request timeout of `K3S_REQUEST_TIMEOUT` seconds (30), since the Kubernetes client has none.
 3. The server's MCP `instructions`, sent to the client on connect, say that tool results follow the kubeconfig's RBAC, and whether cluster building (`K3S_PROVISIONING`) is on. While it's off, they tell the model how to enable it and not to build a cluster another way.
 4. `main()` opens the stdio transport and serves requests. Everything the server prints goes to stderr, because stdout carries the protocol.
 
@@ -63,7 +63,9 @@ sequenceDiagram
 
 - Structured results are returned as pretty-printed JSON in a single `TextContent`. Logs and command output come back as plain text.
 - `apply_manifest` reports each document separately: `created`, `configured`, `unchanged`, or the API server's error message. One failing document doesn't stop the rest.
-- Any other exception, whether an API error, unsupported kind or bad YAML, becomes an MCP error result: `isError: true` with the text `Error executing <tool>: <message>`, including the HTTP status or the API server's message (for example `(403) Reason: Forbidden`). Arguments that don't match a tool's input schema are rejected the same way before the tool runs.
+- Any other exception, whether an API error, unsupported kind or bad YAML, becomes an MCP error result: `isError: true` with the text `Error executing <tool>: <message>`, with the API server's message (for example `deployments.apps is forbidden: User … cannot delete …`). Arguments that don't match a tool's input schema are rejected the same way before the tool runs.
+- When a result was cut, a `note:` line follows it: list calls read at most 1,000 objects (`get_pods` 500 by default), and `get_events` sorts the first 2,000 it reads.
+- Each call runs on a worker thread with its own event loop (`asyncio.to_thread`), because the Kubernetes client is synchronous; the stdio loop stays free for pings, cancellations and other calls. `provision.py`'s tools are asyncio-native and stay on the main loop.
 
 ## Tools and the API calls behind them
 
@@ -85,7 +87,7 @@ sequenceDiagram
 | `get_events` | `list_namespaced_event` / `list_event_for_all_namespaces`, with field selectors for object name, kind and type; sorted newest first | `list events` |
 | `describe_pod` | `read_namespaced_pod` + `list_namespaced_event` for that pod. Environment variables are left out because they can hold credentials. | `get pods`, `list events` |
 | `get_resource_usage` | `metrics.k8s.io/v1beta1` pods or nodes through `CustomObjectsApi`, plus `list_node` for node allocatable | `list pods.metrics.k8s.io` or `nodes.metrics.k8s.io` (metrics-server aggregates these into `view`), and `list nodes` |
-| `get_resource` | Discovery resolves the kind, then a dynamic `get` (list with `limit` and a label selector, or one object without `managedFields`). Secrets are refused before any call. | `list` or `get` on that kind |
+| `get_resource` | Discovery resolves the kind, then a dynamic `get` (list with `limit` and a label selector, or one object without `managedFields`, in `K3S_DEFAULT_NAMESPACE` when no namespace is given). Literal `env` values in pod specs, pod templates and kubectl's last-applied annotation are replaced with a placeholder. Secrets are refused before any call. | `list` or `get` on that kind |
 | `rollout_status` | `read_namespaced_{deployment,stateful_set,daemon_set}`, polled every 2 s up to `wait_seconds` (max 300). Done and failed follow kubectl's rules, including `ProgressDeadlineExceeded`. | `get` on that kind |
 | `rollout_history` | `read_namespaced_deployment` + `list_namespaced_replica_set` by the deployment's selector, kept if owned by it, keyed by `deployment.kubernetes.io/revision` | `get deployments.apps`, `list replicasets.apps` |
 | `get_cluster_info` | `VersionApi.get_code` + `list_node` + `list_namespace` | `list nodes`, `list namespaces` |
@@ -97,7 +99,7 @@ sequenceDiagram
 | `use_cluster` | `new_client_from_config` for that file, then `VersionApi.get_code` to check it; only on success are the API clients swapped | whatever the new file's identity has |
 | `scale_deployment` | `patch_namespaced_deployment_scale` | `patch deployments.apps/scale` |
 | `restart_pod` | `delete_namespaced_pod`; the owning controller re-creates it | `delete pods` |
-| `execute_command` | `connect_get_namespaced_pod_exec` over a WebSocket stream, no TTY or stdin | `create pods/exec` |
+| `execute_command` | `connect_get_namespaced_pod_exec` over a WebSocket stream, no TTY or stdin; returns the output received within `timeout_seconds` (default 60, max 600) | `create pods/exec` |
 | `apply_manifest` | Per document: discovery for the kind, `get`, then a server-side apply `PATCH` (`application/apply-patch+yaml`, field manager `k3s-mcp-server`, optional `dryRun=All` and `force`) | `get` and `patch` on that kind (apply creates through `patch`) |
 | `rollout_restart` | Strategic merge patch of `spec.template.metadata.annotations["kubectl.kubernetes.io/restartedAt"]` | `patch` on that kind |
 | `rollout_undo` | As `rollout_history`, then a JSON patch replacing `spec.template` with the target ReplicaSet's template (minus `pod-template-hash`) | `patch deployments.apps`, `list replicasets.apps` |
@@ -148,7 +150,7 @@ These are properties of the current code, not of Kubernetes:
 - **Building is K3s-only, single control plane, with no teardown tool.** See [PROVISIONING.md](PROVISIONING.md#limits-in-this-release).
 - **`drain_node` holds the call.** It retries evictions blocked by a PodDisruptionBudget for up to `timeout_seconds` (max 600), then reports what's left; the node stays cordoned.
 - **Usage needs metrics-server.** K3s bundles it; on other clusters `get_resource_usage` returns *Metrics API not available* until it's installed.
-- **Blocking calls.** The Kubernetes client is synchronous and is called directly from async handlers, so one slow API call holds up the next. That's fine for one client issuing one call at a time, which is how MCP clients use it.
+- **Cancelling doesn't stop a running call.** A tool runs on a worker thread; if the client cancels, the reply is dropped but the thread finishes its current request, bounded by `K3S_REQUEST_TIMEOUT`.
 
 ## Repository layout
 

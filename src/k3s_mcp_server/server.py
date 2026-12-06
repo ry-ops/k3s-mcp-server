@@ -15,10 +15,11 @@ Configuration via environment variables:
     K3S_DEBUG: Enable debug logging (default: false)
     K3S_PROVISIONING: Enable plan_cluster and create_cluster, which run commands over SSH (default: false)
     K3S_READ_ONLY: Offer only the tools that read, never the ones that change the cluster (default: false)
+    K3S_REQUEST_TIMEOUT: Seconds before a Kubernetes API request gives up; 0 waits forever (default: 30)
 
 Author: ry-ops
 License: MIT
-Version: 1.7.0
+Version: 1.7.1
 """
 
 import asyncio
@@ -47,8 +48,13 @@ from k3s_mcp_server.api import (
     API_TOOLS,
     DESTRUCTIVE_TOOLS,
     IDEMPOTENT_TOOLS,
+    LIST_LIMIT,
     READ_ONLY_TOOLS,
     ApiCoverageMixin,
+    add_note,
+    apply_request_timeout,
+    collect_notes,
+    redact_env,
 )
 
 # Configuration
@@ -87,22 +93,29 @@ class K3sClient(ApiCoverageMixin):
             print(f"K3s MCP Server initialized with kubeconfig: {self.kubeconfig_path}", file=sys.stderr)
 
     def _load_config(self):
-        """Load the startup kubeconfig, or exit with a message."""
-        try:
-            if not os.path.exists(self.kubeconfig_path):
-                print(f"Error: Kubeconfig not found at {self.kubeconfig_path}", file=sys.stderr)
-                print("Set KUBECONFIG environment variable to the correct path", file=sys.stderr)
-                sys.exit(1)
-
-            self._connect(config.new_client_from_config(config_file=self.kubeconfig_path))
-            print(f"Loaded kubeconfig from: {self.kubeconfig_path}", file=sys.stderr)
-
-        except Exception as e:
-            print(f"Error loading kubeconfig: {e}", file=sys.stderr)
-            sys.exit(1)
+        """
+        Load the startup kubeconfig. On failure the server still starts, with
+        load_error set, so the client gets a tool error that explains it (and
+        list_clusters and use_cluster still work) instead of a dead pipe.
+        """
+        self.load_error: str | None = None
+        self.api_client = None
+        self._dynamic = None
+        if not os.path.exists(self.kubeconfig_path):
+            self.load_error = (f"Kubeconfig not found at {self.kubeconfig_path}; set KUBECONFIG "
+                               "to the right path, or pick a cluster with use_cluster")
+        else:
+            try:
+                self._connect(config.new_client_from_config(config_file=self.kubeconfig_path))
+                print(f"Loaded kubeconfig from: {self.kubeconfig_path}", file=sys.stderr)
+            except Exception as e:
+                self.load_error = f"Can't load kubeconfig {self.kubeconfig_path}: {e}"
+        if self.load_error:
+            print(f"Error: {self.load_error}", file=sys.stderr)
 
     def _connect(self, api_client) -> None:
         """Point every API client at one cluster's ApiClient."""
+        apply_request_timeout(api_client)
         self.api_client = api_client
         self.core_v1 = client.CoreV1Api(api_client)
         self.apps_v1 = client.AppsV1Api(api_client)
@@ -193,13 +206,14 @@ class K3sClient(ApiCoverageMixin):
         if path is None:
             raise Exception(f"No cluster named {name!r}; available: {', '.join(clusters) or 'none'}")
         try:
-            api_client = config.new_client_from_config(config_file=path)
+            api_client = apply_request_timeout(config.new_client_from_config(config_file=path))
             version = client.VersionApi(api_client).get_code()
         except Exception as e:
             raise Exception(f"Couldn't connect to {name}, so {self.cluster_name} stays active: {e}") from e
 
         previous = self.cluster_name
         self._connect(api_client)
+        self.load_error = None
         self.kubeconfig_path = path
         self.cluster_name = name
         return {
@@ -330,7 +344,8 @@ class K3sClient(ApiCoverageMixin):
             "labels": node.metadata.labels or {},
         }
 
-    async def get_pods(self, namespace: str | None = None, labels: str | None = None) -> list[dict[str, Any]]:
+    async def get_pods(self, namespace: str | None = None, labels: str | None = None,
+                       limit: int = 500) -> list[dict[str, Any]]:
         """
         List pods in a namespace or across all namespaces.
 
@@ -342,16 +357,19 @@ class K3sClient(ApiCoverageMixin):
             List of pod information dictionaries
         """
         try:
+            limit = max(1, min(int(limit or 500), LIST_LIMIT))
             if namespace:
                 pods = self.core_v1.list_namespaced_pod(
                     namespace=namespace,
-                    label_selector=labels or ""
+                    label_selector=labels or "",
+                    limit=limit,
                 )
             else:
                 pods = self.core_v1.list_pod_for_all_namespaces(
-                    label_selector=labels or ""
+                    label_selector=labels or "",
+                    limit=limit,
                 )
-
+            self._note_if_cut(pods, "pods", limit)
             return [self._format_pod_info(pod) for pod in pods.items]
         except ApiException as e:
             raise Exception(f"Failed to list pods: {self._api_error_message(e)}") from None
@@ -368,9 +386,11 @@ class K3sClient(ApiCoverageMixin):
         """
         try:
             if namespace:
-                deployments = self.apps_v1.list_namespaced_deployment(namespace=namespace)
+                deployments = self.apps_v1.list_namespaced_deployment(namespace=namespace,
+                                                                      limit=LIST_LIMIT)
             else:
-                deployments = self.apps_v1.list_deployment_for_all_namespaces()
+                deployments = self.apps_v1.list_deployment_for_all_namespaces(limit=LIST_LIMIT)
+            self._note_if_cut(deployments, "deployments")
 
             return [self._format_deployment_info(d) for d in deployments.items]
         except ApiException as e:
@@ -405,9 +425,11 @@ class K3sClient(ApiCoverageMixin):
         """
         try:
             if namespace:
-                services = self.core_v1.list_namespaced_service(namespace=namespace)
+                services = self.core_v1.list_namespaced_service(namespace=namespace,
+                                                                limit=LIST_LIMIT)
             else:
-                services = self.core_v1.list_service_for_all_namespaces()
+                services = self.core_v1.list_service_for_all_namespaces(limit=LIST_LIMIT)
+            self._note_if_cut(services, "services")
 
             return [self._format_service_info(s) for s in services.items]
         except ApiException as e:
@@ -441,10 +463,14 @@ class K3sClient(ApiCoverageMixin):
         """List objects in one namespace or all of them."""
         try:
             if namespace:
-                return namespaced_fn(namespace=namespace, label_selector=labels or "").items
-            return all_fn(label_selector=labels or "").items
+                result = namespaced_fn(namespace=namespace, label_selector=labels or "",
+                                       limit=LIST_LIMIT)
+            else:
+                result = all_fn(label_selector=labels or "", limit=LIST_LIMIT)
         except ApiException as e:
             raise Exception(f"Failed to list {what}: {self._api_error_message(e)}") from None
+        self._note_if_cut(result, what)
+        return result.items
 
     async def get_statefulsets(self, namespace: str | None = None) -> list[dict[str, Any]]:
         """List StatefulSets with replica counts and images."""
@@ -947,12 +973,17 @@ class K3sClient(ApiCoverageMixin):
         field_selector = ",".join(selectors)
 
         try:
+            # The API can't sort, so read a bounded batch and sort that
             if namespace:
                 events = self.core_v1.list_namespaced_event(
-                    namespace=namespace, field_selector=field_selector
+                    namespace=namespace, field_selector=field_selector, limit=2000
                 )
             else:
-                events = self.core_v1.list_event_for_all_namespaces(field_selector=field_selector)
+                events = self.core_v1.list_event_for_all_namespaces(
+                    field_selector=field_selector, limit=2000)
+            if getattr(events.metadata, "_continue", None):
+                add_note("Read the first 2000 matching events, so newest-first covers only those; "
+                         "narrow with namespace, name, kind or type")
         except ApiException as e:
             raise Exception(f"Failed to list events: {self._api_error_message(e)}") from None
 
@@ -1107,7 +1138,7 @@ class K3sClient(ApiCoverageMixin):
         ]
 
     async def execute_command(self, pod_name: str, namespace: str, command: list[str],
-                             container: str | None = None) -> str:
+                             container: str | None = None, timeout_seconds: int = 60) -> str:
         """
         Execute a command in a pod.
 
@@ -1116,10 +1147,13 @@ class K3sClient(ApiCoverageMixin):
             namespace: Namespace
             command: Command to execute (as list of strings)
             container: Container name (optional)
+            timeout_seconds: Stop waiting after this long and return what has arrived
+                (default 60, max 600), so tail -f and the like can't hang the call
 
         Returns:
             Command output
         """
+        timeout = max(1, min(int(timeout_seconds or 60), 600))
         try:
             resp = stream(
                 self.core_v1.connect_get_namespaced_pod_exec,
@@ -1130,7 +1164,8 @@ class K3sClient(ApiCoverageMixin):
                 stderr=True,
                 stdin=False,
                 stdout=True,
-                tty=False
+                tty=False,
+                _request_timeout=timeout,
             )
             return resp
         except ApiException as e:
@@ -1302,12 +1337,16 @@ class K3sClient(ApiCoverageMixin):
             raise Exception("Reading Secrets isn't supported: their values would end up in "
                             "the conversation")
         obj_namespace = namespace if resource.namespaced else None
+        if name and resource.namespaced and not obj_namespace:
+            # One object needs a namespace; listing without one means all of them
+            obj_namespace = DEFAULT_NAMESPACE
 
         try:
             if name:
                 obj = resource.get(name=name, namespace=obj_namespace).to_dict()
                 obj.get("metadata", {}).pop("managedFields", None)
-                return obj
+                # Same rule as describe_pod: env values can hold credentials
+                return redact_env(obj)
             result = resource.get(namespace=obj_namespace, label_selector=labels or None,
                                   limit=limit)
         except ApiException as e:
@@ -1448,7 +1487,8 @@ else:
         "running installers through execute_command or a hypervisor's guest agent."
     )
 INSTRUCTIONS = (
-    "k3s-mcp-server manages K3s clusters through the active kubeconfig. "
+    (f"No cluster is connected yet: {k3s.load_error} " if k3s.load_error else "")
+    + "k3s-mcp-server manages K3s clusters through the active kubeconfig. "
     "That kubeconfig's RBAC decides what every cluster tool can do; a 403 means the identity isn't "
     "allowed, not a bug. Secrets are never read. list_clusters and use_cluster switch between the "
     "kubeconfigs in the cluster folder. " + PROVISIONING_STATUS
@@ -1476,7 +1516,8 @@ TOOLS = [
                 "labels": {
                     "type": "string",
                     "description": "Label selector (e.g., 'app=nginx,env=prod')"
-                }
+                },
+                "limit": {"type": "integer", "description": "Maximum pods (default: 500, max: 1000); a note says when there are more"}
             }
         },
     ),
@@ -1609,7 +1650,7 @@ TOOLS = [
     ),
     Tool(
         name="get_resource",
-        description="Read objects of any kind, including custom resources such as K3s HelmCharts, Traefik IngressRoutes or cert-manager Certificates. Without a name it lists objects with a short summary; with a name it returns the whole object. Secrets are refused.",
+        description="Read objects of any kind, including custom resources such as K3s HelmCharts, Traefik IngressRoutes or cert-manager Certificates. Without a name it lists objects with a short summary; with a name it returns the whole object, with env values hidden. Secrets are refused.",
         inputSchema={
             "type": "object",
             "properties": {
@@ -1825,7 +1866,8 @@ TOOLS = [
                     "items": {"type": "string"},
                     "description": "Command to execute as array (e.g., ['ls', '-la'])"
                 },
-                "container": {"type": "string", "description": "Container name (optional)"}
+                "container": {"type": "string", "description": "Container name (optional)"},
+                "timeout_seconds": {"type": "integer", "description": "Return whatever output has arrived after this long (default: 60, max: 600)"}
             },
             "required": ["pod_name", "command"]
         },
@@ -1941,6 +1983,205 @@ async def list_tools() -> list[Tool]:
     return tools
 
 
+# Tools that never touch the active cluster, so they work before one is connected
+NO_CLUSTER_TOOLS = {"list_clusters", "use_cluster", "list_distributions", "cluster_status",
+                    "plan_cluster", "create_cluster"}
+# provision.py is asyncio-native (subprocesses, and its blocking calls already in
+# threads), so its tools stay on the server's event loop
+EVENT_LOOP_TOOLS = {"list_distributions", "cluster_status", "plan_cluster", "create_cluster"}
+
+
+async def _route(name: str, arguments: dict) -> Any:
+    """Run one tool and return its result."""
+    # Route to appropriate handler
+    if name in API_HANDLERS:
+        result = await API_HANDLERS[name](k3s, arguments)
+    elif name == "get_pods":
+        result = await k3s.get_pods(
+            namespace=arguments.get("namespace"),
+            labels=arguments.get("labels"),
+            limit=arguments.get("limit", 500),
+        )
+    elif name == "get_deployments":
+        result = await k3s.get_deployments(namespace=arguments.get("namespace"))
+    elif name == "get_deployment":
+        result = await k3s.get_deployment(
+            name=arguments["name"],
+            namespace=arguments.get("namespace", DEFAULT_NAMESPACE)
+        )
+    elif name == "get_services":
+        result = await k3s.get_services(namespace=arguments.get("namespace"))
+    elif name in ("get_statefulsets", "get_daemonsets", "get_jobs", "get_cronjobs",
+                  "get_ingresses", "get_pvcs"):
+        result = await getattr(k3s, name)(namespace=arguments.get("namespace"))
+    elif name == "get_configmaps":
+        namespace = arguments.get("namespace")
+        if arguments.get("name") and not namespace:
+            namespace = DEFAULT_NAMESPACE
+        result = await k3s.get_configmaps(namespace=namespace, name=arguments.get("name"))
+    elif name == "get_resource":
+        result = await k3s.get_resource(
+            kind=arguments["kind"],
+            name=arguments.get("name"),
+            namespace=arguments.get("namespace"),
+            api_version=arguments.get("api_version"),
+            labels=arguments.get("labels"),
+            limit=arguments.get("limit", 100)
+        )
+    elif name == "rollout_status":
+        result = await k3s.rollout_status(
+            kind=arguments.get("kind", "Deployment"),
+            name=arguments["name"],
+            namespace=arguments.get("namespace", DEFAULT_NAMESPACE),
+            wait_seconds=arguments.get("wait_seconds", 0)
+        )
+    elif name == "rollout_history":
+        suffix = k3s._rollout_kind(arguments.get("kind") or "Deployment")
+        if suffix == "deployment":
+            result = await k3s.rollout_history(
+                name=arguments["name"],
+                namespace=arguments.get("namespace", DEFAULT_NAMESPACE)
+            )
+        else:
+            result = await k3s.revision_history(
+                suffix, arguments["name"], arguments.get("namespace", DEFAULT_NAMESPACE))
+    elif name == "rollout_restart":
+        result = await k3s.rollout_restart(
+            kind=arguments.get("kind", "Deployment"),
+            name=arguments["name"],
+            namespace=arguments.get("namespace", DEFAULT_NAMESPACE)
+        )
+    elif name == "rollout_undo":
+        suffix = k3s._rollout_kind(arguments.get("kind") or "Deployment")
+        if suffix == "deployment":
+            result = await k3s.rollout_undo(
+                name=arguments["name"],
+                namespace=arguments.get("namespace", DEFAULT_NAMESPACE),
+                to_revision=arguments.get("to_revision")
+            )
+        else:
+            result = await k3s.revision_undo(
+                suffix, arguments["name"], arguments.get("namespace", DEFAULT_NAMESPACE),
+                arguments.get("to_revision"))
+    elif name in ("cordon_node", "uncordon_node"):
+        result = await k3s.set_node_schedulable(
+            name=arguments["name"], schedulable=(name == "uncordon_node")
+        )
+    elif name == "list_distributions":
+        result = await provision.list_distributions()
+        result["provisioning"] = {
+            "enabled": PROVISIONING,
+            "tools": PROVISIONING_TOOLS_NAMES,
+            "note": PROVISIONING_STATUS,
+        }
+    elif name == "cluster_status":
+        result = await provision.cluster_status(arguments["name"], KUBECONFIG_DIR)
+    elif name in ("plan_cluster", "create_cluster"):
+        if not PROVISIONING:
+            raise ValueError(
+                f"{name} is disabled: K3S_PROVISIONING isn't set to true. It runs root commands over SSH "
+                "with your key, which no kubeconfig's RBAC can limit, so it's opt-in. Add "
+                "K3S_PROVISIONING=true to this server's environment and restart your MCP client.")
+        build = {k: arguments[k] for k in ("distribution", "version", "ssh_user", "ssh_key") if arguments.get(k)}
+        if name == "plan_cluster":
+            result = await provision.plan_cluster(arguments["name"], arguments["nodes"], KUBECONFIG_DIR, **build)
+        else:
+            result = await provision.create_cluster(arguments["name"], arguments["nodes"], KUBECONFIG_DIR,
+                                                    edit_namespaces=arguments.get("edit_namespaces"), **build)
+    elif name == "list_clusters":
+        result = await k3s.list_clusters()
+    elif name == "use_cluster":
+        result = await k3s.use_cluster(name=arguments["name"])
+    elif name == "get_nodes":
+        result = await k3s.get_nodes()
+    elif name == "scale_deployment":
+        result = await k3s.scale_deployment(
+            name=arguments["name"],
+            namespace=arguments.get("namespace", DEFAULT_NAMESPACE),
+            replicas=arguments["replicas"]
+        )
+    elif name == "restart_pod":
+        result = await k3s.restart_pod(
+            name=arguments["name"],
+            namespace=arguments.get("namespace", DEFAULT_NAMESPACE)
+        )
+    elif name == "get_logs":
+        result = await k3s.get_logs(
+            pod_name=arguments.get("pod_name"),
+            namespace=arguments.get("namespace", DEFAULT_NAMESPACE),
+            container=arguments.get("container"),
+            tail_lines=arguments.get("tail_lines", 100),
+            previous=arguments.get("previous", False),
+            since_seconds=arguments.get("since_seconds"),
+            timestamps=arguments.get("timestamps", False),
+            labels=arguments.get("labels"),
+            workload=arguments.get("workload"),
+            limit_bytes=arguments.get("limit_bytes"),
+        )
+    elif name == "get_events":
+        result = await k3s.get_events(
+            namespace=arguments.get("namespace"),
+            name=arguments.get("name"),
+            kind=arguments.get("kind"),
+            event_type=arguments.get("type"),
+            limit=arguments.get("limit", 50)
+        )
+    elif name == "describe_pod":
+        result = await k3s.describe_pod(
+            name=arguments["name"],
+            namespace=arguments.get("namespace", DEFAULT_NAMESPACE)
+        )
+    elif name == "get_resource_usage":
+        result = await k3s.get_resource_usage(
+            kind=arguments.get("kind", "pods"),
+            namespace=arguments.get("namespace")
+        )
+    elif name == "execute_command":
+        result = await k3s.execute_command(
+            pod_name=arguments["pod_name"],
+            namespace=arguments.get("namespace", DEFAULT_NAMESPACE),
+            command=arguments["command"],
+            container=arguments.get("container"),
+            timeout_seconds=arguments.get("timeout_seconds", 60),
+        )
+    elif name == "apply_manifest":
+        result = await k3s.apply_manifest(
+            manifest_yaml=arguments["manifest_yaml"],
+            namespace=arguments.get("namespace"),
+            dry_run=arguments.get("dry_run", False),
+            force=arguments.get("force", False)
+        )
+    elif name == "delete_resource":
+        result = await k3s.delete_resource(
+            kind=arguments["kind"],
+            name=arguments["name"],
+            namespace=arguments.get("namespace", DEFAULT_NAMESPACE),
+            api_version=arguments.get("api_version"),
+            dry_run=arguments.get("dry_run", False)
+        )
+    elif name == "get_namespaces":
+        result = await k3s.get_namespaces()
+    elif name == "get_cluster_info":
+        result = await k3s.get_cluster_info()
+    else:
+        raise ValueError(f"Unknown tool: {name}")
+    return result
+
+
+async def _run(name: str, arguments: dict) -> Any:
+    """
+    Run a tool without blocking the server.
+
+    The Kubernetes client is synchronous, so a slow call would stall the stdio
+    loop, pings and cancellations included. Each call runs on a worker thread
+    with its own event loop instead; the notes list is shared through the
+    copied context.
+    """
+    if name in EVENT_LOOP_TOOLS:
+        return await _route(name, arguments)
+    return await asyncio.to_thread(asyncio.run, _route(name, arguments))
+
+
 @app.call_tool()
 async def call_tool(name: str, arguments: Any) -> list[TextContent]:
     """
@@ -1961,176 +2202,11 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent]:
         if READ_ONLY and name not in READ_ONLY_MODE_TOOLS:
             raise ValueError(f"{name} changes the cluster and K3S_READ_ONLY is on")
 
-        # Route to appropriate handler
-        if name in API_HANDLERS:
-            result = await API_HANDLERS[name](k3s, arguments)
-        elif name == "get_pods":
-            result = await k3s.get_pods(
-                namespace=arguments.get("namespace"),
-                labels=arguments.get("labels")
-            )
-        elif name == "get_deployments":
-            result = await k3s.get_deployments(namespace=arguments.get("namespace"))
-        elif name == "get_deployment":
-            result = await k3s.get_deployment(
-                name=arguments["name"],
-                namespace=arguments.get("namespace", DEFAULT_NAMESPACE)
-            )
-        elif name == "get_services":
-            result = await k3s.get_services(namespace=arguments.get("namespace"))
-        elif name in ("get_statefulsets", "get_daemonsets", "get_jobs", "get_cronjobs",
-                      "get_ingresses", "get_pvcs"):
-            result = await getattr(k3s, name)(namespace=arguments.get("namespace"))
-        elif name == "get_configmaps":
-            namespace = arguments.get("namespace")
-            if arguments.get("name") and not namespace:
-                namespace = DEFAULT_NAMESPACE
-            result = await k3s.get_configmaps(namespace=namespace, name=arguments.get("name"))
-        elif name == "get_resource":
-            result = await k3s.get_resource(
-                kind=arguments["kind"],
-                name=arguments.get("name"),
-                namespace=arguments.get("namespace"),
-                api_version=arguments.get("api_version"),
-                labels=arguments.get("labels"),
-                limit=arguments.get("limit", 100)
-            )
-        elif name == "rollout_status":
-            result = await k3s.rollout_status(
-                kind=arguments.get("kind", "Deployment"),
-                name=arguments["name"],
-                namespace=arguments.get("namespace", DEFAULT_NAMESPACE),
-                wait_seconds=arguments.get("wait_seconds", 0)
-            )
-        elif name == "rollout_history":
-            suffix = k3s._rollout_kind(arguments.get("kind") or "Deployment")
-            if suffix == "deployment":
-                result = await k3s.rollout_history(
-                    name=arguments["name"],
-                    namespace=arguments.get("namespace", DEFAULT_NAMESPACE)
-                )
-            else:
-                result = await k3s.revision_history(
-                    suffix, arguments["name"], arguments.get("namespace", DEFAULT_NAMESPACE))
-        elif name == "rollout_restart":
-            result = await k3s.rollout_restart(
-                kind=arguments.get("kind", "Deployment"),
-                name=arguments["name"],
-                namespace=arguments.get("namespace", DEFAULT_NAMESPACE)
-            )
-        elif name == "rollout_undo":
-            suffix = k3s._rollout_kind(arguments.get("kind") or "Deployment")
-            if suffix == "deployment":
-                result = await k3s.rollout_undo(
-                    name=arguments["name"],
-                    namespace=arguments.get("namespace", DEFAULT_NAMESPACE),
-                    to_revision=arguments.get("to_revision")
-                )
-            else:
-                result = await k3s.revision_undo(
-                    suffix, arguments["name"], arguments.get("namespace", DEFAULT_NAMESPACE),
-                    arguments.get("to_revision"))
-        elif name in ("cordon_node", "uncordon_node"):
-            result = await k3s.set_node_schedulable(
-                name=arguments["name"], schedulable=(name == "uncordon_node")
-            )
-        elif name == "list_distributions":
-            result = await provision.list_distributions()
-            result["provisioning"] = {
-                "enabled": PROVISIONING,
-                "tools": PROVISIONING_TOOLS_NAMES,
-                "note": PROVISIONING_STATUS,
-            }
-        elif name == "cluster_status":
-            result = await provision.cluster_status(arguments["name"], KUBECONFIG_DIR)
-        elif name in ("plan_cluster", "create_cluster"):
-            if not PROVISIONING:
-                raise ValueError(
-                    f"{name} is disabled: K3S_PROVISIONING isn't set to true. It runs root commands over SSH "
-                    "with your key, which no kubeconfig's RBAC can limit, so it's opt-in. Add "
-                    "K3S_PROVISIONING=true to this server's environment and restart your MCP client.")
-            build = {k: arguments[k] for k in ("distribution", "version", "ssh_user", "ssh_key") if arguments.get(k)}
-            if name == "plan_cluster":
-                result = await provision.plan_cluster(arguments["name"], arguments["nodes"], KUBECONFIG_DIR, **build)
-            else:
-                result = await provision.create_cluster(arguments["name"], arguments["nodes"], KUBECONFIG_DIR,
-                                                        edit_namespaces=arguments.get("edit_namespaces"), **build)
-        elif name == "list_clusters":
-            result = await k3s.list_clusters()
-        elif name == "use_cluster":
-            result = await k3s.use_cluster(name=arguments["name"])
-        elif name == "get_nodes":
-            result = await k3s.get_nodes()
-        elif name == "scale_deployment":
-            result = await k3s.scale_deployment(
-                name=arguments["name"],
-                namespace=arguments.get("namespace", DEFAULT_NAMESPACE),
-                replicas=arguments["replicas"]
-            )
-        elif name == "restart_pod":
-            result = await k3s.restart_pod(
-                name=arguments["name"],
-                namespace=arguments.get("namespace", DEFAULT_NAMESPACE)
-            )
-        elif name == "get_logs":
-            result = await k3s.get_logs(
-                pod_name=arguments.get("pod_name"),
-                namespace=arguments.get("namespace", DEFAULT_NAMESPACE),
-                container=arguments.get("container"),
-                tail_lines=arguments.get("tail_lines", 100),
-                previous=arguments.get("previous", False),
-                since_seconds=arguments.get("since_seconds"),
-                timestamps=arguments.get("timestamps", False),
-                labels=arguments.get("labels"),
-                workload=arguments.get("workload"),
-                limit_bytes=arguments.get("limit_bytes"),
-            )
-        elif name == "get_events":
-            result = await k3s.get_events(
-                namespace=arguments.get("namespace"),
-                name=arguments.get("name"),
-                kind=arguments.get("kind"),
-                event_type=arguments.get("type"),
-                limit=arguments.get("limit", 50)
-            )
-        elif name == "describe_pod":
-            result = await k3s.describe_pod(
-                name=arguments["name"],
-                namespace=arguments.get("namespace", DEFAULT_NAMESPACE)
-            )
-        elif name == "get_resource_usage":
-            result = await k3s.get_resource_usage(
-                kind=arguments.get("kind", "pods"),
-                namespace=arguments.get("namespace")
-            )
-        elif name == "execute_command":
-            result = await k3s.execute_command(
-                pod_name=arguments["pod_name"],
-                namespace=arguments.get("namespace", DEFAULT_NAMESPACE),
-                command=arguments["command"],
-                container=arguments.get("container")
-            )
-        elif name == "apply_manifest":
-            result = await k3s.apply_manifest(
-                manifest_yaml=arguments["manifest_yaml"],
-                namespace=arguments.get("namespace"),
-                dry_run=arguments.get("dry_run", False),
-                force=arguments.get("force", False)
-            )
-        elif name == "delete_resource":
-            result = await k3s.delete_resource(
-                kind=arguments["kind"],
-                name=arguments["name"],
-                namespace=arguments.get("namespace", DEFAULT_NAMESPACE),
-                api_version=arguments.get("api_version"),
-                dry_run=arguments.get("dry_run", False)
-            )
-        elif name == "get_namespaces":
-            result = await k3s.get_namespaces()
-        elif name == "get_cluster_info":
-            result = await k3s.get_cluster_info()
-        else:
-            raise ValueError(f"Unknown tool: {name}")
+        if k3s.load_error and name not in NO_CLUSTER_TOOLS:
+            raise RuntimeError(f"No cluster is connected. {k3s.load_error}")
+
+        notes = collect_notes()
+        result = await _run(name, arguments)
 
         # Format response
         if isinstance(result, str):
@@ -2143,6 +2219,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent]:
         if k3s.multi_cluster() and name not in ("list_clusters", "use_cluster", "list_distributions",
                                                  "cluster_status", "plan_cluster", "create_cluster"):
             content.append(TextContent(type="text", text=f"cluster: {k3s.cluster_name}"))
+        content.extend(TextContent(type="text", text=f"note: {n}") for n in notes)
         return content
 
     except Exception as e:

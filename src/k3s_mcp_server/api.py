@@ -13,7 +13,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from collections import Counter
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any
 
@@ -26,6 +28,109 @@ from mcp.types import Tool
 
 DEFAULT_NAMESPACE = os.getenv("K3S_DEFAULT_NAMESPACE", "default")
 FIELD_MANAGER = "k3s-mcp-server"
+
+# Seconds before any Kubernetes API request gives up (0 waits forever)
+REQUEST_TIMEOUT = float(os.getenv("K3S_REQUEST_TIMEOUT", "30"))
+# Most objects one list call returns; more are reported, not returned
+LIST_LIMIT = 1000
+
+ENV_HIDDEN = "(hidden: env values can hold credentials)"
+_LAST_APPLIED = "kubectl.kubernetes.io/last-applied-configuration"
+_ENV_VALUE_PATH = re.compile(r"\benv\[\d+\]\.value$")
+_ENV_PATH = re.compile(r"\benv(\[\d+\])?$")
+
+# Notes a tool call collects for the client, such as "output was cut"
+_NOTES: ContextVar[list | None] = ContextVar("k3s_mcp_notes", default=None)
+
+
+def add_note(message: str) -> None:
+    """Tell the client something about this call's result, such as a cut list."""
+    notes = _NOTES.get()
+    if notes is not None and message not in notes:
+        notes.append(message)
+
+
+def collect_notes() -> list:
+    """Start collecting notes for the current call; returns the list they land in."""
+    notes: list = []
+    _NOTES.set(notes)
+    return notes
+
+
+def apply_request_timeout(api_client):
+    """
+    Give every request through this ApiClient a default timeout.
+
+    The client has no global setting, and a call without _request_timeout waits
+    forever on an API server that stops answering. Both the old and the new
+    (37+) generated transports call rest_client.request, so wrapping it covers
+    typed, dynamic and raw calls alike.
+    """
+    rest = api_client.rest_client
+    if REQUEST_TIMEOUT <= 0 or getattr(rest, "_k3s_mcp_timeout", False):
+        return api_client
+    original = rest.request
+
+    def request(*args, **kwargs):
+        if kwargs.get("_request_timeout") is None:
+            kwargs["_request_timeout"] = REQUEST_TIMEOUT
+        return original(*args, **kwargs)
+
+    rest.request = request
+    rest._k3s_mcp_timeout = True
+    return api_client
+
+
+def _redact_last_applied(text: Any) -> Any:
+    """kubectl's last-applied annotation holds the whole manifest, env values included."""
+    if not isinstance(text, str):
+        return text
+    try:
+        return json.dumps(redact_env(json.loads(text)), separators=(",", ":"))
+    except ValueError:
+        return "(hidden: not valid JSON)"
+
+
+def redact_env(obj: Any) -> Any:
+    """
+    A copy with every literal env value hidden: in pod specs, pod templates
+    (Deployments, Jobs, CronJobs, custom resources) and kubectl's last-applied
+    annotation. valueFrom references are kept; they name a source, not a value.
+    """
+    if isinstance(obj, dict):
+        out = {}
+        for key, value in obj.items():
+            if key == "env" and isinstance(value, list):
+                out[key] = [{**e, "value": ENV_HIDDEN}
+                            if isinstance(e, dict) and e.get("value") not in (None, "")
+                            else redact_env(e) for e in value]
+            elif key == _LAST_APPLIED:
+                out[key] = _redact_last_applied(value)
+            else:
+                out[key] = redact_env(value)
+        return out
+    if isinstance(obj, list):
+        return [redact_env(x) for x in obj]
+    return obj
+
+
+def _redact_change(change: dict) -> dict:
+    """Hide env values in one diff_manifest change."""
+    path = change["path"]
+    for side in ("before", "after"):
+        if side not in change:
+            continue
+        value = change[side]
+        if _ENV_VALUE_PATH.search(path):
+            change[side] = ENV_HIDDEN
+        elif _ENV_PATH.search(path):
+            change[side] = (redact_env({"env": value})["env"] if isinstance(value, list)
+                            else redact_env({"env": [value]})["env"][0])
+        elif path.endswith(_LAST_APPLIED):
+            change[side] = _redact_last_applied(value)
+        else:
+            change[side] = redact_env(value)
+    return change
 
 _PATCH_TYPES = {
     "merge": "application/merge-patch+json",
@@ -711,7 +816,8 @@ class ApiCoverageMixin:
                 if live is None:
                     entry["action"] = "create"
                 else:
-                    changes = _diff(self._comparable(live), self._comparable(applied))
+                    changes = [_redact_change(c) for c in
+                               _diff(self._comparable(live), self._comparable(applied))]
                     if resource.group_version == "v1" and kind == "Secret":
                         for c in changes:
                             if c["path"].startswith(("data", "stringData")) or "last-applied" in c["path"]:
@@ -964,10 +1070,19 @@ class ApiCoverageMixin:
     def _list_any(self, namespaced_fn, all_fn, namespace, what, labels=None):
         try:
             if namespace:
-                return namespaced_fn(namespace, label_selector=labels or "").items
-            return all_fn(label_selector=labels or "").items
+                result = namespaced_fn(namespace, label_selector=labels or "", limit=LIST_LIMIT)
+            else:
+                result = all_fn(label_selector=labels or "", limit=LIST_LIMIT)
         except ApiException as e:
             raise Exception(f"Failed to list {what}: {self._api_error_message(e)}") from None
+        self._note_if_cut(result, what)
+        return result.items
+
+    @staticmethod
+    def _note_if_cut(result, what: str, limit: int = LIST_LIMIT) -> None:
+        """Add a note when a list call stopped at its limit."""
+        if getattr(result.metadata, "_continue", None):
+            add_note(f"Only the first {limit} {what} were read; narrow with a namespace or labels")
 
     async def get_hpas(self, namespace: str | None = None) -> list:
         api = self._api(client.AutoscalingV2Api)

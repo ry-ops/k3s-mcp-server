@@ -43,7 +43,7 @@ async def test_read_only_mode_hides_and_refuses_writes(server_module, monkeypatc
 async def test_call_tool_routes_api_tools_with_defaults(server_module, monkeypatch):
     fake = NS(scale=AsyncMock(return_value={"ok": True}),
               set_cronjob_suspended=AsyncMock(return_value={"ok": True}),
-              multi_cluster=lambda: False, cluster_name="test")
+              multi_cluster=lambda: False, cluster_name="test", load_error=None)
     monkeypatch.setattr(server_module, "k3s", fake)
     await server_module.call_tool("scale", {"kind": "sts", "name": "db", "replicas": 3})
     fake.scale.assert_awaited_once_with("sts", "db", 3, None, None)
