@@ -1,8 +1,9 @@
-# Optional: let k3s-mcp-server cordon and uncordon nodes.
+# Optional: let k3s-mcp-server cordon, uncordon, taint and drain nodes.
 #
-# cordon_node and uncordon_node patch a node's spec.unschedulable, which
-# deploy/rbac.yaml doesn't allow. Apply this on top of it only if you want the
-# server to take nodes in and out of scheduling:
+# cordon_node, uncordon_node and taint_node patch a node, and drain_node also
+# evicts the node's pods in every namespace through the Eviction API. None of that
+# is allowed by deploy/rbac.yaml. Apply this on top of it only if you want the
+# server to take nodes in and out of service:
 #
 #   kubectl apply -f deploy/rbac-node-ops.yaml
 #
@@ -18,6 +19,10 @@ rules:
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "patch"]
+  # drain_node: evictions respect PodDisruptionBudgets, unlike deleting pods
+  - apiGroups: [""]
+    resources: ["pods/eviction"]
+    verbs: ["create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

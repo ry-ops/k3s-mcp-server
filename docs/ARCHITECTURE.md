@@ -1,6 +1,6 @@
 # Architecture
 
-k3s-mcp-server is one Python module, [`src/k3s_mcp_server/server.py`](../src/k3s_mcp_server/server.py). It turns MCP tool calls into Kubernetes API calls through the official Python client. It has no database, no cache and no state between calls. The kubeconfig decides which cluster it reaches and what it may do there.
+k3s-mcp-server is three Python modules: [`server.py`](../src/k3s_mcp_server/server.py) (client, core tools, router), [`api.py`](../src/k3s_mcp_server/api.py) (the wider API coverage and K3s kinds) and [`provision.py`](../src/k3s_mcp_server/provision.py) (cluster building over SSH). It turns MCP tool calls into Kubernetes API calls through the official Python client. It has no database, no cache and no state between calls. The kubeconfig decides which cluster it reaches and what it may do there.
 
 ```mermaid
 flowchart LR
@@ -22,9 +22,9 @@ flowchart LR
 
 | Piece | What it does |
 |---|---|
-| **MCP server** | `mcp.server.Server` from the MCP Python SDK (pinned below 2.0). `list_tools` returns 34 tool definitions, or 36 with `K3S_PROVISIONING=true` with JSON Schemas. `call_tool` hands each call to the router. It runs over stdio until the client closes the pipe. |
+| **MCP server** | `mcp.server.Server` from the MCP Python SDK (pinned below 2.0). `list_tools` returns 72 tool definitions, or 74 with `K3S_PROVISIONING=true`, with JSON Schemas and MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`). With `K3S_READ_ONLY=true` it lists only the reading tools, and `call_tool` refuses the others. `call_tool` hands each call to the router. It runs over stdio until the client closes the pipe. |
 | **Tool router** | One `call_tool` function: fills in the default namespace, calls the matching `K3sClient` method, and formats the result. |
-| **`K3sClient`** | Loads the kubeconfig once and holds the API clients. The tools use `CoreV1Api`, `AppsV1Api`, `BatchV1Api`, `NetworkingV1Api`, `CustomObjectsApi` for metrics, and a `DynamicClient` for `apply_manifest`, `get_resource` and `delete_resource`, which is created on first use because it runs API discovery. Each method is a thin wrapper over one or two API calls that trims the response down to the fields worth reading. |
+| **`K3sClient`** | Loads the kubeconfig once and holds the API clients. It inherits `ApiCoverageMixin` from `api.py`, which holds the tools added in 1.7.0 and registers them in `API_TOOLS` and `API_HANDLERS`; `call_tool` checks that table before its own routes. The tools use `CoreV1Api`, `AppsV1Api`, `BatchV1Api`, `NetworkingV1Api`, `CustomObjectsApi` for metrics, and a `DynamicClient` for `apply_manifest`, `get_resource` and `delete_resource`, which is created on first use because it runs API discovery. Each method is a thin wrapper over one or two API calls that trims the response down to the fields worth reading. |
 | **Kubernetes API** | Does all the real work, including authentication and authorization. The server never checks permissions itself. |
 
 ## Startup
@@ -82,7 +82,6 @@ sequenceDiagram
 | `get_pvcs` | `list_namespaced_persistent_volume_claim` / `list_persistent_volume_claim_for_all_namespaces` | `list persistentvolumeclaims` |
 | `get_nodes` | `list_node` | `list nodes` (cluster-scoped; the built-in `view` role doesn't include it) |
 | `get_namespaces` | `list_namespace` | `list namespaces` |
-| `get_logs` | `read_namespaced_pod_log` with `tail_lines` (default 100) and optional `previous` | `get pods/log` |
 | `get_events` | `list_namespaced_event` / `list_event_for_all_namespaces`, with field selectors for object name, kind and type; sorted newest first | `list events` |
 | `describe_pod` | `read_namespaced_pod` + `list_namespaced_event` for that pod. Environment variables are left out because they can hold credentials. | `get pods`, `list events` |
 | `get_resource_usage` | `metrics.k8s.io/v1beta1` pods or nodes through `CustomObjectsApi`, plus `list_node` for node allocatable | `list pods.metrics.k8s.io` or `nodes.metrics.k8s.io` (metrics-server aggregates these into `view`), and `list nodes` |
@@ -103,13 +102,37 @@ sequenceDiagram
 | `rollout_restart` | Strategic merge patch of `spec.template.metadata.annotations["kubectl.kubernetes.io/restartedAt"]` | `patch` on that kind |
 | `rollout_undo` | As `rollout_history`, then a JSON patch replacing `spec.template` with the target ReplicaSet's template (minus `pod-template-hash`) | `patch deployments.apps`, `list replicasets.apps` |
 | `cordon_node` / `uncordon_node` | `patch_node` setting `spec.unschedulable` | `patch nodes` (cluster-scoped; only from [`deploy/rbac-node-ops.yaml`](../deploy/rbac-node-ops.yaml)) |
+| `taint_node` | `read_node`, then a merge patch of `spec.taints` guarded by `resourceVersion` | `get`, `patch nodes` (node-ops) |
+| `drain_node` | `list_pod_for_all_namespaces` by `spec.nodeName`; mirror and DaemonSet pods skipped; refuses before any change if a pod has no controller or uses emptyDir (unless `force` / `delete_emptydir_data`). Then cordon and `create_namespaced_pod_eviction` per pod, retrying 429 (PodDisruptionBudget) every 5 s until `timeout_seconds`, and waits for the pods to go. `dry_run` sends evictions with `dryRun=All` and doesn't cordon. | `list pods`, `patch nodes`, `create pods/eviction` (node-ops) |
+| `get_logs` | `read_namespaced_pod_log` with `tail_lines` (default 100, max 5000), `limit_bytes` (default 200 KB), `since_seconds`, `timestamps`, `previous`. With `labels` or `workload`, `list_namespaced_pod` by that selector (a workload's `spec.selector`), then up to 10 pods | `get pods/log`, `list pods` |
+| `rollout_history` / `rollout_undo` for StatefulSets and DaemonSets | `list_namespaced_controller_revision` by the workload's selector, kept if owned by it; undo sends the revision's `data` as a strategic merge patch, like kubectl | `list controllerrevisions.apps`, `patch` on that kind |
+| `rollout_pause` / `rollout_resume` | Patch `spec.paused` on a Deployment | `patch deployments.apps` |
+| `scale` | Discovery, then `GET` and merge `PATCH` on the kind's `/scale` subresource | `get`, `patch` on `<kind>/scale` |
+| `patch_resource` | Discovery, then `PATCH` with `application/merge-patch+json`, `strategic-merge-patch+json` or `json-patch+json`, optional `dryRun=All`; returns whether `resourceVersion` moved, never the object | `get`, `patch` on that kind |
+| `label_resource` / `annotate_resource` | `GET`, refuse changed keys unless `overwrite`, then a merge patch of `metadata.labels` / `annotations` (`null` removes) | `get`, `patch` on that kind |
+| `trigger_cronjob` | `read_namespaced_cron_job`, then `create_namespaced_job` from `spec.jobTemplate`, owned by the CronJob and annotated `cronjob.kubernetes.io/instantiate: manual` | `get cronjobs.batch`, `create jobs.batch` |
+| `suspend_cronjob` / `resume_cronjob` | Patch `spec.suspend` | `patch cronjobs.batch` |
+| `wait_for` | Dynamic `GET` every 2 s up to `timeout_seconds` (max 300): a status condition, a dotted field path, or 404 for `delete` | `get` on that kind |
+| `diff_manifest` | Per document: `GET` the live object, then server-side apply with `dryRun=All` (retried with `force` on a conflict, which is reported); compares the two without `status` and bookkeeping metadata. Secret data paths show no values. | `get`, `patch` on that kind |
+| `can_i` / `list_permissions` / `whoami` | `SelfSubjectAccessReview`, `SelfSubjectRulesReview`, `SelfSubjectReview` (Kubernetes 1.28+) | none: every authenticated identity may ask about itself |
+| `api_resources` | The dynamic client's discovery cache, minus subresources and List kinds | discovery (allowed to all authenticated users) |
+| `explain` | `GET /openapi/v3`, then the group-version's schema document (cached per cluster); walks `$ref` and `allOf` down the field path | none beyond authentication |
+| `cluster_health` | `GET /readyz?verbose` and `/livez?verbose`, `list_node`, `list_pod_for_all_namespaces`, Warning events | `list nodes`, `list pods`, `list events` |
+| `get_hpas` · `get_pdbs` · `get_replicasets` · `get_network_policies` · `get_quotas` · `get_service_accounts` · `get_endpoints` | List calls on `autoscaling/v2`, `policy/v1`, `apps/v1`, `networking.k8s.io/v1`, core `resourcequotas` and `limitranges`, `serviceaccounts` (plus bindings when readable), `discovery.k8s.io/v1` EndpointSlices by `kubernetes.io/service-name` | `list` on each (all in `view`) |
+| `get_persistent_volumes` · `get_storage_classes` · `get_roles` · `get_role_bindings` | `list_persistent_volume`, `list_storage_class`, RBAC v1 list calls | `list` on each (`k3s-mcp-cluster-reader` in `deploy/rbac.yaml`) |
+| `get_secrets` | `list_namespaced_secret`; only names, types and key names leave the server | `list secrets` (only where `edit` is bound) |
+| `get_helm_charts` · `set_helm_chart_values` | `helm.cattle.io/v1` HelmCharts and HelmChartConfigs, `read_namespaced_job` for each install job; setting values is a server-side apply of a HelmChartConfig | `list helmcharts`, `get jobs`; `patch helmchartconfigs` to set |
+| `get_k3s_addons` · `get_etcd_snapshots` | `k3s.cattle.io/v1` Addons and ETCDSnapshotFiles | `list` on each (`k3s-mcp-cluster-reader`) |
+| `get_ingressroutes` | `traefik.io/v1alpha1` (falling back to `traefik.containo.us`) IngressRoutes, IngressRouteTCPs and IngressRouteUDPs | `list` on each (`k3s-mcp-cluster-reader`) |
+| `get_servicelb` | LoadBalancer services, and pods labelled `svccontroller.k3s.cattle.io/svcname` | `list services`, `list pods` |
+| `get_upgrade_plans` | `upgrade.cattle.io/v1` Plans | `list plans` (`k3s-mcp-cluster-reader`) |
 | `delete_resource` | Discovery resolves the kind (kind, plural, singular or short name; core and `apps` win ties, otherwise `api_version` is required), then `DELETE` with `propagationPolicy: Background` and optional `dryRun` in the body | `delete` on that kind |
 
-[`deploy/rbac.yaml`](../deploy/rbac.yaml) grants all of the read rows cluster-wide (`view` plus a node-reader role) and the write rows only in namespaces bound to `edit`. Custom resources are covered only when their CRD's ClusterRoles aggregate into `view` and `edit`: cert-manager's do, while K3s's `HelmChart` and Traefik's don't. Node cordoning needs the opt-in [`deploy/rbac-node-ops.yaml`](../deploy/rbac-node-ops.yaml).
+[`deploy/rbac.yaml`](../deploy/rbac.yaml) grants all of the read rows cluster-wide (`view`, a node-reader role, and `k3s-mcp-cluster-reader` for volumes, storage classes, RBAC objects and the K3s, Traefik and upgrade-controller kinds) and the write rows only in namespaces bound to `edit`. Other custom resources are covered only when their CRD's ClusterRoles aggregate into `view` and `edit`: cert-manager's do. Writing K3s and Traefik kinds (`set_helm_chart_values`, say) needs a Role of your own. Cordoning, tainting and draining nodes need the opt-in [`deploy/rbac-node-ops.yaml`](../deploy/rbac-node-ops.yaml).
 
 ## Security boundary
 
-The server holds no secrets of its own and adds no permission checks. **The kubeconfig's RBAC is the boundary.** Nine tools change state, and `execute_command` runs arbitrary commands inside containers, so:
+The server holds no secrets of its own and adds no permission checks beyond the optional `K3S_READ_ONLY` switch. **The kubeconfig's RBAC is the boundary.** 21 tools change state, `execute_command` runs arbitrary commands inside containers, and `drain_node` evicts pods in every namespace, so:
 
 - Give the server a scoped service account, not cluster-admin. See the README's [Safety](../README.md#safety) section.
 - Keep tool approval on in your MCP client, so a person sees each write before it runs.
@@ -121,17 +144,17 @@ The server holds no secrets of its own and adds no permission checks. **The kube
 These are properties of the current code, not of Kubernetes:
 
 - **`apply_manifest` needs a name.** Server-side apply addresses objects by name, so `generateName` isn't supported.
-- **No log following.** `get_logs` returns the last *N* lines.
-- **Rollbacks are for Deployments.** `rollout_undo` and `rollout_history` read ReplicaSets; StatefulSet and DaemonSet history (ControllerRevisions) isn't covered.
+- **No log following.** `get_logs` returns the last *N* lines (or those since a time), from up to 10 pods.
 - **Building is K3s-only, single control plane, with no teardown tool.** See [PROVISIONING.md](PROVISIONING.md#limits-in-this-release).
-- **No drain.** `cordon_node` stops scheduling; evicting running pods is left to you.
+- **`drain_node` holds the call.** It retries evictions blocked by a PodDisruptionBudget for up to `timeout_seconds` (max 600), then reports what's left; the node stays cordoned.
 - **Usage needs metrics-server.** K3s bundles it; on other clusters `get_resource_usage` returns *Metrics API not available* until it's installed.
 - **Blocking calls.** The Kubernetes client is synchronous and is called directly from async handlers, so one slow API call holds up the next. That's fine for one client issuing one call at a time, which is how MCP clients use it.
 
 ## Repository layout
 
 ```
-src/k3s_mcp_server/server.py   the whole server: K3sClient, tool definitions, router, entry points
+src/k3s_mcp_server/server.py   K3sClient, the core tool definitions, router, entry points
+src/k3s_mcp_server/api.py      ApiCoverageMixin and the tools added in 1.7.0 (API_TOOLS, API_HANDLERS)
 src/k3s_mcp_server/__init__.py package metadata (__version__)
 deploy/rbac.yaml               least-privilege service account for the server
 deploy/rbac-node-ops.yaml      optional ClusterRole for cordon_node and uncordon_node

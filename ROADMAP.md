@@ -8,6 +8,16 @@ Each item says **why** it matters. Strike an item through, or move it to **Done*
 
 ## Done
 
+- **1.7.0: API coverage.** Every item in **4. API coverage** and **5. K3s-specific** below, as 38 new
+  tools (72 in all, 74 with provisioning), in a new module, `api.py`, dispatched from one table.
+  Also from this list: tool annotations (MCP 1), `K3S_READ_ONLY` (MCP 2), API server messages
+  instead of whole ApiExceptions (Fixes 3), kubectl-style pod status with restarts (Fixes 6),
+  ServiceLB addresses in `get_services` (Fixes 7), `get_logs` byte and line caps (part of Fixes 5),
+  `[tool.ruff.lint]` (part of Fixes 10), and unit tests plus a live-cluster smoke test (part of
+  Health 2). `deploy/rbac.yaml` gains `k3s-mcp-cluster-reader` for the kinds `view` leaves out, and
+  `deploy/rbac-node-ops.yaml` gains `pods/eviction` for `drain_node`. Dependencies refreshed
+  (kubernetes 37.0.3; mcp stays on 1.x). Raw API paths go through `DynamicClient.request`,
+  because kubernetes-client 37 changed `ApiClient.call_api`'s signature.
 - **1.6.1: `get_services` crashed on every call** ([#22](https://github.com/ry-ops/k3s-mcp-server/issues/22)).
   kubernetes-client 36.0.0 renamed `V1ServiceSpec.external_i_ps` to `external_ips`, and the lockfile
   installs 37.0.0, so `_format_service_info` raised `AttributeError`. It now reads either name, and
@@ -22,7 +32,7 @@ Each item says **why** it matters. Strike an item through, or move it to **Done*
 2. **No request timeouts.** No call passes `_request_timeout`, so an unreachable API server or a
    command that never exits (`execute_command` with `tail -f`, say) hangs the tool forever. Add a
    default timeout (env `K3S_REQUEST_TIMEOUT`) and a `timeout_seconds` argument on `execute_command`.
-3. **Error messages dump the whole ApiException.** The older methods (`get_pods`, `get_deployments`,
+3. ~~**Error messages dump the whole ApiException.**~~ Done in 1.7.0. The older methods (`get_pods`, `get_deployments`,
    `get_services`, `get_nodes`, `get_logs`, `get_events`, `describe_pod`, `execute_command`,
    `get_namespaces`, `get_cluster_info`, `_list`) format `{e}`, which includes the HTTP response headers.
    Use `_api_error_message` everywhere, as the newer tools do.
@@ -34,10 +44,10 @@ Each item says **why** it matters. Strike an item through, or move it to **Done*
    (`get_pods` across all namespaces, `get_events`) have no server-side `limit`. A busy cluster can
    return more than a client can take. Cap the sizes and say so when the output is cut, the way
    `get_resource` reports `truncated`.
-6. **Pod status is the phase, not what kubectl shows.** `_format_pod_info` reports `Running` for a pod
+6. ~~**Pod status is the phase, not what kubectl shows.**~~ Done in 1.7.0. `_format_pod_info` reports `Running` for a pod
    whose container is in `CrashLoopBackOff`. Derive the status the way kubectl's STATUS column does,
    from waiting and terminated reasons, and add a `restarts` total.
-7. **Services hide ServiceLB addresses.** `get_services` shows `spec.externalIPs` but not
+7. ~~**Services hide ServiceLB addresses.**~~ Done in 1.7.0 (`load_balancer`, and `get_servicelb`). `get_services` shows `spec.externalIPs` but not
    `status.loadBalancer.ingress`, which is where K3s ServiceLB (Klipper) puts the address of a
    LoadBalancer service: kubectl's EXTERNAL-IP column. Add `load_balancer` to the output.
 8. **The import exits the process.** `k3s = K3sClient()` runs at import and calls `sys.exit(1)` if
@@ -65,10 +75,10 @@ Each item says **why** it matters. Strike an item through, or move it to **Done*
 
 ## 3. MCP improvements
 
-1. **Tool annotations.** Set `readOnlyHint` on the reads, and `destructiveHint` and `idempotentHint`
+1. ~~**Tool annotations.**~~ Done in 1.7.0. Set `readOnlyHint` on the reads, and `destructiveHint` and `idempotentHint`
    on the writes (`delete_resource`, `restart_pod`, `rollout_undo`, `apply_manifest`,
    `execute_command`, `cordon_node`, `create_cluster`). Clients use them to decide what to confirm.
-2. **Read-only mode.** An env flag, `K3S_READ_ONLY=true`, that leaves out every tool that changes the
+2. ~~**Read-only mode.**~~ Done in 1.7.0. An env flag, `K3S_READ_ONLY=true`, that leaves out every tool that changes the
    cluster. RBAC already enforces this, but hiding the tools stops the model from trying them.
 3. **Structured output.** Return `structuredContent` with an `outputSchema` alongside the JSON text,
    so clients can render results without parsing them.
@@ -81,6 +91,8 @@ Each item says **why** it matters. Strike an item through, or move it to **Done*
    MCP progress notifications.
 
 ## 4. API coverage
+
+**Done in 1.7.0**: every operation and summary below has a tool. Kept for the record.
 
 The review went through every API group in kubernetes-client 37.0.0. Two things cover most of it
 already. `get_resource` and `delete_resource` work on any kind, including CRDs, and `apply_manifest`
@@ -141,6 +153,8 @@ Kinds that people look at often and that `get_resource` shows as raw objects:
 8. **EndpointSlice**: why a service has no ready endpoints.
 
 ## 5. K3s-specific
+
+**Done in 1.7.0**, except taking and restoring etcd snapshots, which stays with item 6.3.
 
 K3s adds these to the Kubernetes API. Today they're reachable only through `get_resource` and
 `apply_manifest`.

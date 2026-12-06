@@ -1,8 +1,9 @@
 # A least-privilege identity for k3s-mcp-server.
 #
-# - Read access across the cluster: the built-in `view` ClusterRole, plus node
-#   reads, which `view` leaves out (get_nodes and get_cluster_info need them).
-#   `view` can't read Secrets.
+# - Read access across the cluster: the built-in `view` ClusterRole, plus reads
+#   that `view` leaves out: nodes, PersistentVolumes and StorageClasses, RBAC
+#   objects (roles and bindings, never Secrets), and the K3s, Traefik and
+#   system-upgrade-controller custom resources. `view` can't read Secrets.
 # - Write access (scale, restart, rollouts, exec, apply, delete) only in the namespaces
 #   that get an `edit` RoleBinding. `edit` can read Secrets in those namespaces.
 #
@@ -41,6 +42,50 @@ rules:
   - apiGroups: [""]
     resources: [nodes]
     verbs: [get, list, watch]
+---
+# Read-only access to kinds `view` leaves out, for the summary tools:
+# get_persistent_volumes, get_storage_classes, get_roles, get_role_bindings,
+# get_helm_charts, get_k3s_addons, get_etcd_snapshots, get_ingressroutes and
+# get_upgrade_plans. None of these is a Secret.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: k3s-mcp-cluster-reader
+rules:
+  - apiGroups: [""]
+    resources: [persistentvolumes]
+    verbs: [get, list, watch]
+  - apiGroups: [storage.k8s.io]
+    resources: [storageclasses]
+    verbs: [get, list, watch]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, rolebindings, clusterroles, clusterrolebindings]
+    verbs: [get, list, watch]
+  - apiGroups: [helm.cattle.io]
+    resources: [helmcharts, helmchartconfigs]
+    verbs: [get, list, watch]
+  - apiGroups: [k3s.cattle.io]
+    resources: [addons, etcdsnapshotfiles]
+    verbs: [get, list, watch]
+  - apiGroups: [traefik.io, traefik.containo.us]
+    resources: ["*"]
+    verbs: [get, list, watch]
+  - apiGroups: [upgrade.cattle.io]
+    resources: [plans]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: k3s-mcp-cluster-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: k3s-mcp-cluster-reader
+subjects:
+  - kind: ServiceAccount
+    name: k3s-mcp
+    namespace: k3s-mcp
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
