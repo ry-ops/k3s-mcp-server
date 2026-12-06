@@ -1,7 +1,12 @@
 """The server over MCP itself, through the SDK's in-memory client."""
 
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock
+
 import pytest
 from mcp.client import Client
+
+from k3s_mcp_server import api
 
 
 @pytest.fixture
@@ -63,3 +68,27 @@ def test_structured_wraps_lists_and_adds_notes():
 async def test_instructions_reach_the_client(server):
     async with Client(server.app) as client:
         assert "K3s" in (client.instructions or "")
+
+
+async def test_progress_reaches_the_client(server, monkeypatch):
+    async def get_nodes():
+        api.report_progress(1, 2, "halfway")
+        api.report_progress(2, 2, "done")
+        return []
+
+    fake = NS(get_nodes=AsyncMock(side_effect=get_nodes), multi_cluster=lambda: False,
+              cluster_name="test", load_error=None)
+    monkeypatch.setattr(server, "k3s", fake)
+    seen = []
+
+    async def on_progress(progress, total, message):
+        seen.append((progress, total, message))
+
+    async with Client(server.app) as client:
+        result = await client.call_tool("get_nodes", {}, progress_callback=on_progress)
+    assert not result.is_error
+    assert seen == [(1, 2, "halfway"), (2, 2, "done")]
+
+
+def test_report_progress_outside_a_call_is_a_no_op():
+    api.report_progress(1, 2, "nobody listening")

@@ -65,6 +65,7 @@ sequenceDiagram
 - `apply_manifest` reports each document separately: `created`, `configured`, `unchanged`, or the API server's error message. One failing document doesn't stop the rest.
 - Any other exception, whether an API error, unsupported kind or bad YAML, becomes an MCP error result: `isError: true` with the text `Error executing <tool>: <message>`, with the API server's message (for example `deployments.apps is forbidden: User … cannot delete …`). Arguments that don't match a tool's input schema are rejected the same way before the tool runs.
 - When a result was cut, a `note:` line follows it: list calls read at most 1,000 objects (`get_pods` 500 by default), and `get_events` sorts the first 2,000 it reads.
+- Long calls send MCP progress notifications when the client asks for them (a `progressToken`): `rollout_status` with `wait_seconds`, `wait_for`, `drain_node` (pods evicted out of the total, then pods still terminating) and `create_cluster` (six steps). Tools call `api.report_progress`, which hops from the worker thread back to the server's loop; the last updates are flushed before the result is sent.
 - Each call runs on a worker thread with its own event loop (`asyncio.to_thread`), because the Kubernetes client is synchronous; the stdio loop stays free for pings, cancellations and other calls. `provision.py`'s tools are asyncio-native and stay on the main loop.
 
 ## Tools and the API calls behind them

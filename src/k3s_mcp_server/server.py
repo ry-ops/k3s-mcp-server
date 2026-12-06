@@ -65,6 +65,8 @@ from k3s_mcp_server.api import (
     apply_request_timeout,
     collect_notes,
     redact_env,
+    report_progress,
+    set_progress,
 )
 from k3s_mcp_server.schemas import output_schema, structured
 
@@ -830,7 +832,9 @@ class K3sClient(ApiCoverageMixin):
         """
         suffix = self._rollout_kind(kind)
         read = getattr(self.apps_v1, f"read_namespaced_{suffix}")
-        deadline = asyncio.get_running_loop().time() + max(0, min(wait_seconds, 300))
+        wait = max(0, min(wait_seconds, 300))
+        start = asyncio.get_running_loop().time()
+        deadline = start + wait
         while True:
             try:
                 obj = read(name=name, namespace=namespace)
@@ -838,8 +842,10 @@ class K3sClient(ApiCoverageMixin):
                 raise Exception(f"Failed to get {self._KIND_NAMES[suffix]} {name}: "
                                 f"{self._api_error_message(e)}") from None
             state = self._rollout_state(suffix, obj)
-            if state["done"] or state.get("failed") or asyncio.get_running_loop().time() >= deadline:
+            now = asyncio.get_running_loop().time()
+            if state["done"] or state.get("failed") or now >= deadline:
                 break
+            report_progress(round(now - start), wait, state.get("message") or f"Waiting for {name} to roll out")
             await asyncio.sleep(2)
         return {"kind": self._KIND_NAMES[suffix], "name": name, "namespace": namespace, **state}
 
@@ -2194,6 +2200,15 @@ async def _on_call_tool(ctx: ServerRequestContext, params: CallToolRequestParams
     not as JSON-RPC errors, so the model sees the message and can correct itself.
     """
     arguments = dict(params.arguments or {})
+    # Tools run on worker threads, so progress hops back to this loop to be sent
+    loop = asyncio.get_running_loop()
+    sent: list = []
+
+    def progress(value: float, total: float | None, message: str | None) -> None:
+        sent.append(asyncio.run_coroutine_threadsafe(
+            ctx.session.report_progress(value, total, message), loop))
+
+    set_progress(progress)
     validator = _VALIDATORS.get(params.name)
     if validator:
         problem = best_match(validator.iter_errors(arguments))
@@ -2202,6 +2217,8 @@ async def _on_call_tool(ctx: ServerRequestContext, params: CallToolRequestParams
             return _error(f"Input validation error{f' at {where}' if where else ''}: {problem.message}")
     try:
         content, data = await _execute(params.name, arguments)
+        if sent:  # let the last updates go out before the result
+            await asyncio.wait([asyncio.wrap_future(f) for f in sent], timeout=2)
         return CallToolResult(content=content, structured_content=data)
     except Exception as e:
         return _error(str(e))

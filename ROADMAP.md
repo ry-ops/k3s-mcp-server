@@ -86,7 +86,7 @@ Each item says **why** it matters. Strike an item through, or move it to **Done*
 5. **Resources and prompts.** Expose cluster info and `api-resources` as MCP resources. Add prompts
    for common jobs: "why is this pod failing", "is this rollout healthy", "what changed in this
    namespace".
-6. **Progress for long calls.** `rollout_status` with `wait_seconds` and `create_cluster` should send
+6. ~~**Progress for long calls.**~~ Done: `rollout_status`, `wait_for`, `drain_node` and `create_cluster` send progress notifications. Was: `rollout_status` with `wait_seconds` and `create_cluster` should send
    MCP progress notifications.
 
 ## 4. API coverage
