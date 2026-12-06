@@ -668,6 +668,170 @@ async def remove_node(name: str, host: str, kubeconfig_dir: str, drain, dry_run:
     }
 
 
+# Day 2: etcd snapshots and certificates -----------------------------------------
+
+SNAPSHOT_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,120}$")
+
+
+async def _first_server(meta: dict) -> SSH:
+    """An SSH session to the first server that answers."""
+    for host in meta["servers"]:
+        node = SSH(host, meta["ssh_user"], meta.get("ssh_key"))
+        rc, _, _ = await node.run("sudo -n true", timeout=30)
+        if rc == 0:
+            return node
+    raise Exception("No server answered over SSH")
+
+
+async def _snapshots(node: SSH) -> list[dict[str, Any]]:
+    out = await node.check("sudo k3s etcd-snapshot ls -o json 2>/dev/null", "listing etcd snapshots")
+    items = json.loads(out or "{}").get("items") or []
+    rows = [{"name": (i.get("spec") or {}).get("snapshotName"),
+             "node": (i.get("spec") or {}).get("nodeName"),
+             "location": (i.get("spec") or {}).get("location"),
+             "size_bytes": int((i.get("status") or {}).get("size") or 0),
+             "created": (i.get("status") or {}).get("creationTime"),
+             "ready": (i.get("status") or {}).get("readyToUse")} for i in items]
+    return sorted(rows, key=lambda r: r["created"] or "", reverse=True)
+
+
+async def etcd_snapshot(name: str, kubeconfig_dir: str, action: str = "list", prefix: str = "mcp",
+                        snapshot: str | None = None, retention: int | None = None) -> dict[str, Any]:
+    """List, save, prune or delete etcd snapshots on a cluster create_cluster built."""
+    meta = load_metadata(kubeconfig_dir, name)
+    if not meta:
+        raise Exception(f"etcd_snapshot works on clusters create_cluster built; {name!r} has no record. "
+                        "get_etcd_snapshots lists snapshots on any K3s cluster")
+    if meta.get("datastore") != "etcd":
+        raise Exception(f"{name} runs on sqlite, which has no etcd snapshots; back up "
+                        "/var/lib/rancher/k3s/server/db on the server instead")
+    if not SNAPSHOT_RE.fullmatch(prefix):
+        raise ValueError("prefix must be lowercase letters, digits, '.' and '-'")
+    node = await _first_server(meta)
+    if action == "list":
+        return {"name": name, "server": node.host, "snapshots": await _snapshots(node)}
+    if action == "save":
+        report_progress(0, 1, f"Saving an etcd snapshot on {node.host}")
+        await node.check(f"sudo k3s etcd-snapshot save --name {prefix} 2>&1", "saving the etcd snapshot",
+                         timeout=600)
+        rows = await _snapshots(node)
+        return {"name": name, "saved": [r for r in rows if (r["name"] or "").startswith(prefix + "-")][:len(meta["servers"])],
+                "snapshots": len(rows)}
+    if action == "prune":
+        keep = int(retention or 5)
+        if keep < 1:
+            raise ValueError("retention must be at least 1")
+        before = await _snapshots(node)
+        await node.check(f"sudo k3s etcd-snapshot prune --name {prefix} --snapshot-retention {keep} 2>&1",
+                         "pruning etcd snapshots", timeout=600)
+        after = await _snapshots(node)
+        gone = {r["name"] for r in before} - {r["name"] for r in after}
+        return {"name": name, "prefix": prefix, "retention": keep, "deleted": sorted(gone), "left": len(after)}
+    if action == "delete":
+        if not snapshot or not SNAPSHOT_RE.fullmatch(snapshot):
+            raise ValueError("delete needs snapshot, a name from action=list")
+        await node.check(f"sudo k3s etcd-snapshot delete {snapshot} 2>&1", "deleting the etcd snapshot")
+        return {"name": name, "deleted": snapshot, "left": len(await _snapshots(node))}
+    raise ValueError("action must be list, save, prune or delete")
+
+
+_CERT_CHECK = "sudo k3s certificate check --output json 2>/dev/null"
+
+
+def _cert_summary(raw: str) -> dict[str, Any]:
+    """The soonest-expiring leaf certificate (CAs aside) and any not OK."""
+    certs = [c for c in json.loads(raw or "{}").get("Certificates") or [] if "CertSign" not in (c.get("Usages") or [])]
+    if not certs:
+        return {"certificates": 0}
+    soonest = min(certs, key=lambda c: c.get("ExpiryTime") or "")
+    return {"certificates": len(certs), "soonest_expiry": soonest.get("ExpiryTime"),
+            "soonest": soonest.get("Filename"),
+            "not_ok": sorted({c["Filename"] for c in certs if c.get("Status") != "OK"})}
+
+
+async def _wait_heartbeat(api, hostname: str, since: datetime, timeout: float = 300) -> bool:
+    """Wait until the node's kubelet reports Ready after a restart (the API may be down meanwhile)."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    core = client.CoreV1Api(api)
+    while loop.time() < deadline:
+        try:
+            n = await asyncio.to_thread(core.read_node, hostname)
+            ready = next((c for c in n.status.conditions or [] if c.type == "Ready"), None)
+            if ready and ready.status == "True" and ready.last_heartbeat_time and ready.last_heartbeat_time > since:
+                return True
+        except Exception:
+            pass  # the API server restarts with a single server
+        await asyncio.sleep(5)
+    return False
+
+
+async def rotate_certificates(name: str, kubeconfig_dir: str, dry_run: bool = True) -> dict[str, Any]:
+    """
+    Renew the K3s component certificates on every node: servers one at a time,
+    then agents, each stopped, rotated with `k3s certificate rotate` and started.
+    The CAs stay, so existing kubeconfigs keep working; the local admin kubeconfig
+    is refreshed with the new admin certificate.
+    """
+    meta, paths, api = _existing(name, kubeconfig_dir, "rotate_certificates")
+    hosts = [(h, "server") for h in meta["servers"]] + [(h, "agent") for h in meta["agents"]]
+
+    async def check(host: str) -> dict[str, Any]:
+        node = SSH(host, meta["ssh_user"], meta.get("ssh_key"))
+        rc, out, err = await node.run(f"{_CERT_CHECK}; echo; hostname", timeout=60)
+        if rc != 0:
+            return {"host": host, "error": err.strip().splitlines()[-1] if err.strip() else f"exit {rc}"}
+        body, _, hostname = out.rstrip().rpartition("\n")
+        return {"host": host, "hostname": hostname.strip(), **_cert_summary(body)}
+
+    before = {c["host"]: c for c in await asyncio.gather(*(check(h) for h, _ in hosts))}
+    unreachable = [h for h, c in before.items() if "error" in c]
+    if dry_run:
+        downtime = ("The API server is down for each server's restart (about 30 s), since there's only one"
+                    if len(meta["servers"]) == 1 else
+                    "Servers restart one at a time, so the API stays up")
+        return {"name": name, "dry_run": True,
+                "nodes": [{**before[h], "role": r} for h, r in hosts],
+                "steps": [f"On each server in turn ({', '.join(meta['servers'])}), then each agent: stop K3s, "
+                          "run k3s certificate rotate, start K3s, wait until its kubelet reports Ready",
+                          f"Refresh {paths['admin_kubeconfig']} with the new admin certificate"],
+                "notes": [downtime, "The CAs aren't changed, so kubeconfigs and joined nodes keep working",
+                          *([f"Unreachable now: {', '.join(unreachable)}"] if unreachable else [])],
+                "next": "Nothing changed. Call rotate_certificates again with dry_run=false to do it."}
+    if unreachable:
+        raise Exception(f"Not every node answers over SSH ({', '.join(unreachable)}); nothing was rotated")
+
+    results = []
+    for i, (host, role) in enumerate(hosts):
+        service = "k3s" if role == "server" else "k3s-agent"
+        report_progress(i, len(hosts), f"Rotating certificates on {host} ({role})")
+        node = SSH(host, meta["ssh_user"], meta.get("ssh_key"))
+        started = datetime.now(timezone.utc)
+        await node.check(f"sudo systemctl stop {service} && sudo k3s certificate rotate >/dev/null 2>&1 "
+                         f"&& sudo systemctl start {service}", f"rotating certificates on {host}", timeout=300)
+        ready = await _wait_heartbeat(api, before[host]["hostname"], started)
+        after = (await check(host))
+        results.append({"host": host, "role": role, "ready": ready,
+                        "soonest_expiry_before": before[host].get("soonest_expiry"),
+                        "soonest_expiry_after": after.get("soonest_expiry")})
+        if not ready:
+            return {"name": name, "dry_run": False, "nodes": results,
+                    "status": f"Stopped: {host} didn't report Ready within 300 s after the restart; the "
+                              "remaining nodes weren't touched. Check it, then run rotate_certificates again"}
+
+    # The admin kubeconfig: the same CA and address, the new admin client certificate
+    endpoint_server = SSH(meta["servers"][0], meta["ssh_user"], meta.get("ssh_key"))
+    fresh = yaml.safe_load(await endpoint_server.check("sudo cat /etc/rancher/k3s/k3s.yaml", "reading the admin kubeconfig"))
+    with open(paths["admin_kubeconfig"]) as f:
+        admin = yaml.safe_load(f)
+    admin["users"][0]["user"] = fresh["users"][0]["user"]
+    fd = os.open(paths["admin_kubeconfig"], os.O_WRONLY | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        yaml.safe_dump(admin, f, sort_keys=False)
+    return {"name": name, "dry_run": False, "nodes": results, "admin_kubeconfig_refreshed": True,
+            "status": "Rotated"}
+
+
 # Destroy ---------------------------------------------------------------------
 
 _UNINSTALL = ("sudo sh -c 'if [ -x /usr/local/bin/k3s-uninstall.sh ]; then /usr/local/bin/k3s-uninstall.sh "

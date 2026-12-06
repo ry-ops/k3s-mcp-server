@@ -140,3 +140,27 @@ def test_quorum_warning():
     assert provision._quorum_warning(3) is None
     assert "tolerate 0" in provision._quorum_warning(2)
     assert "tolerate 1" in provision._quorum_warning(4)
+
+
+# etcd snapshots and certificates --------------------------------------------------
+
+def test_cert_summary_skips_cas_and_finds_the_soonest():
+    raw = json.dumps({"Certificates": [
+        {"Filename": "a.crt", "Usages": ["ClientAuth"], "ExpiryTime": "2027-12-06T21:40:00Z", "Status": "OK"},
+        {"Filename": "a.crt", "Usages": ["CertSign"], "ExpiryTime": "2026-01-01T00:00:00Z", "Status": "OK"},
+        {"Filename": "b.crt", "Usages": ["ServerAuth"], "ExpiryTime": "2027-03-01T00:00:00Z", "Status": "WARNING"},
+    ]})
+    s = provision._cert_summary(raw)
+    assert s == {"certificates": 2, "soonest_expiry": "2027-03-01T00:00:00Z", "soonest": "b.crt",
+                 "not_ok": ["b.crt"]}
+
+
+async def test_etcd_snapshot_guards(tmp_path):
+    with pytest.raises(Exception, match="get_etcd_snapshots"):
+        await provision.etcd_snapshot("lab", str(tmp_path))
+    d = _cluster(tmp_path, datastore="sqlite")
+    with pytest.raises(Exception, match="no etcd snapshots"):
+        await provision.etcd_snapshot("lab", d)
+    d = _cluster(tmp_path)
+    with pytest.raises(ValueError, match="prefix"):
+        await provision.etcd_snapshot("lab", d, action="save", prefix="x; rm -rf /")

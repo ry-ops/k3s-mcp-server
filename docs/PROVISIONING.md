@@ -47,6 +47,23 @@ For clusters `create_cluster` built (they have a record), `add_node` and `remove
 - **`add_node`** checks the machine over SSH like `plan_cluster` does, reads the join token from a server (into memory, written to the new node through stdin, never returned), installs **the version the cluster runs** (not the channel's newest), waits until the node is Ready and adds it to the record. `role: server` needs the etcd datastore; it warns when that leaves an even number of servers. `dry_run: true` shows the plan.
 - **`remove_node`** drains the node with `drain_node`'s logic (emptyDir data is lost, as the node is going away), deletes the Node (K3s then removes a server's etcd member), runs the uninstall script and updates the record. It's a **dry run by default**. If the drain doesn't finish, say a PodDisruptionBudget blocks it, it stops with the node cordoned and nothing uninstalled. It refuses the only server, and the server the kubeconfigs reach the cluster through (directly or by the registration address resolving to it).
 
+## etcd snapshots
+
+`etcd_snapshot` runs `k3s etcd-snapshot` on a server of a cluster `create_cluster` built with the etcd datastore:
+
+| `action` | What it does |
+|---|---|
+| `list` (default) | Every snapshot: name, node, location, size, time |
+| `save` | Take one now, named `<prefix>-<node>-<timestamp>` (prefix default `mcp`) |
+| `prune` | Keep the newest `retention` (default 5) whose names start with `prefix`, delete the rest |
+| `delete` | Delete one, by its name from `list` |
+
+`prune` matches names by plain prefix, so `mcp` also matches `mcp-test-…`. K3s's own scheduled snapshots are `etcd-snapshot-…` and are only touched with that prefix. Restoring a snapshot resets the cluster (`k3s server --cluster-reset --cluster-reset-restore-path=…` on one server, then rejoining the others), so it's left to you. `get_etcd_snapshots` reads snapshots on any K3s cluster, without SSH.
+
+## Certificates
+
+K3s's component certificates last a year. `rotate_certificates` renews them: as a **dry run** (the default) it shows each node's soonest expiry; for real, it stops K3s on each server in turn, runs `k3s certificate rotate`, starts it and waits until the node's kubelet reports Ready again, then does the same on each agent, and finally refreshes the local admin kubeconfig. The CAs don't change, so both kubeconfigs and every node keep working. With one server, the API is down while it restarts (about 30 seconds); with three or more, it stays up.
+
 ## Removing a cluster
 
 `destroy_cluster` uninstalls K3s from every node (agents first, then servers) and deletes the cluster's kubeconfigs and record. It runs as a **dry run by default**, listing each node with what's installed there and the files it would delete; pass `dry_run: false` to do it. It can't be undone, so Claude is told to show you the dry run and wait for your go-ahead.
@@ -70,7 +87,7 @@ Ubuntu cloud images made by `deploy_cloud_vms` meet all of these. `plan_cluster`
 |---|---|---|---|
 | `~/.kube/clusters/<name>.yaml` | 600 | A token for the `k3s-mcp` service account: `view` and node reads cluster-wide, `edit` in the namespaces you choose (default `default`) | `use_cluster`, and any tool that reads a kubeconfig |
 | `~/.kube/clusters/<name>-admin.yaml` | 600 | The cluster-admin kubeconfig from the server node, pointed at its address | You. `use_cluster` never offers `-admin` files |
-| `~/.kube/clusters/<name>.cluster.json` | 600 | The cluster's servers and agents, SSH user and key path, version, datastore and registration address. No secrets | `add_node`, `remove_node`, `destroy_cluster` and `cluster_status` |
+| `~/.kube/clusters/<name>.cluster.json` | 600 | The cluster's servers and agents, SSH user and key path, version, datastore and registration address. No secrets | The day-2 tools and `cluster_status` |
 | `/etc/rancher/k3s/config.yaml` on each node | 600, root | The join token, and the server address on agents | K3s |
 
 The service account matches [`deploy/rbac.yaml`](../deploy/rbac.yaml).

@@ -14,6 +14,8 @@ each one has a [GitHub release](https://github.com/ry-ops/k3s-mcp-server/release
 - **`add_node` and `remove_node`** for clusters `create_cluster` built. Adding installs the version the
   cluster runs; removing drains, deletes the Node (K3s drops a server's etcd member) and uninstalls,
   as a dry run by default, and refuses the only server or the one the kubeconfigs point at.
+- **`etcd_snapshot`** (list, save, prune, delete) and **`rotate_certificates`** (servers one at a time, then
+  agents; refreshes the local admin kubeconfig; dry run by default) for clusters `create_cluster` built.
 - **A provisioning test harness** (`tests/provisioning/`): SSH "machines" in Docker.
 - **Following logs.** `get_logs` takes `follow_seconds` (up to 120) to wait for new lines from one pod,
   with progress as they arrive, and `since_time` to continue from the timestamp the last call's note
