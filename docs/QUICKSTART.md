@@ -106,16 +106,16 @@ Each of these maps onto one or two of the 72 tools:
 | *"Run the backup CronJob now."* | `trigger_cronjob` |
 | *"Turn on Traefik's access log."* | `get_helm_charts`, then `set_helm_chart_values` |
 | *"Show logs from every `web` pod."* | `get_logs` with `workload: deployment/web` |
+| *"Watch the api pod's logs for a minute."* | `get_logs` with `follow_seconds: 60`, then `since_time` to keep going |
 | *"Which Helm charts did K3s install?"* | `get_resource` with kind `HelmChart` (needs read access to that CRD) |
 
 Writes outside the namespaces you gave `edit` come back as `403 Forbidden`. That's the RBAC from step 3 doing its job.
 
 ### What it can't do
 
-- **Read Secrets.** No tool does, on purpose: their values would end up in the conversation.
-- **Follow logs.** `get_logs` returns the last *N* lines (100 by default).
-- **Drain nodes.** `cordon_node` stops new pods landing on a node, but moving running pods off it is up to you.
-- **Roll back StatefulSets or DaemonSets.** `rollout_undo` handles Deployments only.
+- **Read Secret values.** `get_secrets` lists names, types and keys only, on purpose: values would end up in the conversation.
+- **Stream logs indefinitely.** `get_logs` with `follow_seconds` waits up to 120 seconds for one pod, then returns; `since_time` continues from where it stopped.
+- **Run interactive commands.** `execute_command` has no TTY or stdin, and returns after `timeout_seconds`.
 
 ## Checklist
 
