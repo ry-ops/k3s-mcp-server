@@ -24,7 +24,7 @@ import re
 import secrets
 import ssl
 import urllib.request
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import yaml
 from kubernetes import client, config
@@ -49,17 +49,17 @@ DISTRIBUTIONS = [
 class SSH:
     """Run commands on one node with the system ssh client (keys, agent and known_hosts as usual)."""
 
-    def __init__(self, host: str, user: str, key: Optional[str] = None):
+    def __init__(self, host: str, user: str, key: str | None = None):
         self.host, self.user, self.key = host, user, key
 
-    def _argv(self, command: str) -> List[str]:
+    def _argv(self, command: str) -> list[str]:
         argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
                 "-o", "StrictHostKeyChecking=accept-new", "-o", "ServerAliveInterval=15"]
         if self.key:
             argv += ["-i", os.path.expanduser(self.key)]
         return argv + [f"{self.user}@{self.host}", command]
 
-    async def run(self, command: str, stdin: Optional[bytes] = None, timeout: float = 600) -> tuple:
+    async def run(self, command: str, stdin: bytes | None = None, timeout: float = 600) -> tuple:
         proc = await asyncio.create_subprocess_exec(
             *self._argv(command), stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
@@ -67,10 +67,10 @@ class SSH:
             out, err = await asyncio.wait_for(proc.communicate(stdin), timeout)
         except asyncio.TimeoutError:
             proc.kill()
-            raise Exception(f"{self.host}: timed out after {timeout:.0f}s")
+            raise Exception(f"{self.host}: timed out after {timeout:.0f}s") from None
         return proc.returncode, out.decode(errors="replace"), err.decode(errors="replace")
 
-    async def check(self, command: str, what: str, stdin: Optional[bytes] = None, timeout: float = 600) -> str:
+    async def check(self, command: str, what: str, stdin: bytes | None = None, timeout: float = 600) -> str:
         """Run a command that must succeed; on failure report only the tail of stderr."""
         rc, out, err = await self.run(command, stdin, timeout)
         if rc != 0:
@@ -81,7 +81,7 @@ class SSH:
 
 # Versions --------------------------------------------------------------------
 
-def _k3s_channels() -> Dict[str, Any]:
+def _k3s_channels() -> dict[str, Any]:
     """K3s release channels: stable, latest and the newest three minors."""
     try:
         with urllib.request.urlopen(K3S_CHANNELS_URL, timeout=10) as resp:
@@ -104,7 +104,7 @@ def _install_env(version: str) -> str:
     return f"INSTALL_K3S_CHANNEL={version}"
 
 
-async def list_distributions() -> Dict[str, Any]:
+async def list_distributions() -> dict[str, Any]:
     k3s = dict(DISTRIBUTIONS[0])
     k3s["versions"] = await asyncio.to_thread(_k3s_channels)
     return {"distributions": [k3s] + DISTRIBUTIONS[1:]}
@@ -122,7 +122,7 @@ PROBE = ("echo arch=$(uname -m); echo cpus=$(nproc); "
          "echo internet=$(curl -sfI -m 8 https://get.k3s.io >/dev/null && echo yes || echo no)")
 
 
-def _validate(name: str, distribution: str, hosts: List[str], kubeconfig_dir: str) -> None:
+def _validate(name: str, distribution: str, hosts: list[str], kubeconfig_dir: str) -> None:
     if not NAME_RE.fullmatch(name or ""):
         raise ValueError("name must be 1-40 lowercase letters, digits or '-', not starting or ending with '-'")
     if name.endswith("-admin"):
@@ -138,22 +138,22 @@ def _validate(name: str, distribution: str, hosts: List[str], kubeconfig_dir: st
             raise ValueError(f"{path} already exists; pick another name or remove the old cluster's files")
 
 
-def _paths(kubeconfig_dir: str, name: str) -> Dict[str, str]:
+def _paths(kubeconfig_dir: str, name: str) -> dict[str, str]:
     return {"kubeconfig": os.path.join(kubeconfig_dir, f"{name}.yaml"),
             "admin_kubeconfig": os.path.join(kubeconfig_dir, f"{name}-admin.yaml")}
 
 
-async def plan_cluster(name: str, nodes: List[str], kubeconfig_dir: str, distribution: str = "k3s",
+async def plan_cluster(name: str, nodes: list[str], kubeconfig_dir: str, distribution: str = "k3s",
                        version: str = "stable", ssh_user: str = "ubuntu",
-                       ssh_key: Optional[str] = None) -> Dict[str, Any]:
+                       ssh_key: str | None = None) -> dict[str, Any]:
     """Check every node and list what create_cluster would do. Changes nothing."""
     _validate(name, distribution, nodes, kubeconfig_dir)
     _install_env(version)
     minimum = DISTRIBUTIONS[0]
 
-    async def probe(i: int, host: str) -> Dict[str, Any]:
+    async def probe(i: int, host: str) -> dict[str, Any]:
         role = "server" if i == 0 else "agent"
-        entry: Dict[str, Any] = {"host": host, "role": role, "blockers": [], "warnings": []}
+        entry: dict[str, Any] = {"host": host, "role": role, "blockers": [], "warnings": []}
         rc, out, err = await SSH(host, ssh_user, ssh_key).run(PROBE, timeout=60)
         if rc != 0:
             entry["blockers"].append(f"SSH as {ssh_user} failed: {err.strip().splitlines()[-1] if err.strip() else f'exit {rc}'}")
@@ -202,7 +202,7 @@ async def plan_cluster(name: str, nodes: List[str], kubeconfig_dir: str, distrib
 
 # Create ----------------------------------------------------------------------
 
-def _write_private(path: str, data: Dict[str, Any]) -> None:
+def _write_private(path: str, data: dict[str, Any]) -> None:
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as f:
@@ -215,10 +215,10 @@ def _fingerprint(ca_b64: str) -> str:
     return "SHA256:" + ":".join(digest[i:i + 2] for i in range(0, len(digest), 2))
 
 
-def _rbac_objects(edit_namespaces: List[str]) -> List[Dict[str, Any]]:
+def _rbac_objects(edit_namespaces: list[str]) -> list[dict[str, Any]]:
     """The objects in deploy/rbac.yaml, with edit bound in each chosen namespace."""
     sa = {"kind": "ServiceAccount", "name": SERVICE_ACCOUNT, "namespace": SERVICE_ACCOUNT}
-    objs: List[Dict[str, Any]] = [
+    objs: list[dict[str, Any]] = [
         {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": SERVICE_ACCOUNT}},
         {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": SERVICE_ACCOUNT, "namespace": SERVICE_ACCOUNT}},
         {"apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/service-account-token",
@@ -244,7 +244,7 @@ def _rbac_objects(edit_namespaces: List[str]) -> List[Dict[str, Any]]:
     return objs
 
 
-async def _wait_ready(api: client.ApiClient, expected: int, timeout: float = 600) -> List[Dict[str, Any]]:
+async def _wait_ready(api: client.ApiClient, expected: int, timeout: float = 600) -> list[dict[str, Any]]:
     core, apps = client.CoreV1Api(api), client.AppsV1Api(api)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
@@ -269,9 +269,9 @@ async def _wait_ready(api: client.ApiClient, expected: int, timeout: float = 600
         await asyncio.sleep(5)
 
 
-async def create_cluster(name: str, nodes: List[str], kubeconfig_dir: str, distribution: str = "k3s",
-                         version: str = "stable", ssh_user: str = "ubuntu", ssh_key: Optional[str] = None,
-                         edit_namespaces: Optional[List[str]] = None) -> Dict[str, Any]:
+async def create_cluster(name: str, nodes: list[str], kubeconfig_dir: str, distribution: str = "k3s",
+                         version: str = "stable", ssh_user: str = "ubuntu", ssh_key: str | None = None,
+                         edit_namespaces: list[str] | None = None) -> dict[str, Any]:
     """Build the cluster, then write its admin and scoped kubeconfigs. Returns paths, never secrets."""
     plan = await plan_cluster(name, nodes, kubeconfig_dir, distribution, version, ssh_user, ssh_key)
     if not plan["ready"]:
@@ -360,7 +360,7 @@ async def create_cluster(name: str, nodes: List[str], kubeconfig_dir: str, distr
 
 # Status ----------------------------------------------------------------------
 
-async def cluster_status(name: str, kubeconfig_dir: str) -> Dict[str, Any]:
+async def cluster_status(name: str, kubeconfig_dir: str) -> dict[str, Any]:
     """Nodes, versions and Ready state of a cluster in the folder, without switching to it."""
     path = _paths(kubeconfig_dir, name)["kubeconfig"]
     if not NAME_RE.fullmatch(name or "") or not os.path.exists(path):
@@ -370,7 +370,7 @@ async def cluster_status(name: str, kubeconfig_dir: str) -> Dict[str, Any]:
         items = (await asyncio.to_thread(client.CoreV1Api(api).list_node)).items
         version = (await asyncio.to_thread(client.VersionApi(api).get_code)).git_version
     except Exception as e:
-        raise Exception(f"Couldn't reach {name}: {e}")
+        raise Exception(f"Couldn't reach {name}: {e}") from e
     nodes = [{
         "name": n.metadata.name,
         "ready": next((c.status == "True" for c in n.status.conditions or [] if c.type == "Ready"), False),

@@ -56,9 +56,7 @@ Each item says **why** it matters. Strike an item through, or move it to **Done*
 9. **Tool counts are hand-written in the docs.** `docs/QUICKSTART.md` still said 32 (fixed in 1.6.1;
    there are 34, or 36 with provisioning). The README badge and ARCHITECTURE.md will drift the same
    way with the next tool. Check the count in CI, or drop the number from the prose.
-10. **`pyproject.toml` lint config is stale.** `[tool.ruff] select/ignore` belong under
-    `[tool.ruff.lint]`, and `ruff check src` reports 151 findings, most of them `typing.Dict` to
-    `dict` (UP006) and missing `raise … from e` (B904). Fix them once, then keep them at zero in CI.
+10. ~~**`pyproject.toml` lint config is stale.**~~ Done: `[tool.ruff.lint]` in 1.7.0, and the 133 findings in `server.py` and `provision.py` fixed (124 by `ruff --fix`, 11 `raise … from` by hand). CI runs `ruff check src tests` and holds it at zero.
 
 ## 2. Project health
 

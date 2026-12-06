@@ -21,26 +21,25 @@ License: MIT
 Version: 1.7.0
 """
 
-import os
-import sys
-import json
-import yaml
-from typing import Any, Optional, Dict, List
-from pathlib import Path
-import re
 import asyncio
+import json
+import os
+import re
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
+import mcp.server.stdio
+import yaml
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
-from kubernetes.stream import stream
-from kubernetes.utils import parse_quantity
 from kubernetes.dynamic import DynamicClient
 from kubernetes.dynamic.exceptions import NotFoundError, ResourceNotFoundError
-
+from kubernetes.stream import stream
+from kubernetes.utils import parse_quantity
 from mcp.server import Server
-from mcp.types import Tool, TextContent, ToolAnnotations
-import mcp.server.stdio
+from mcp.types import TextContent, Tool, ToolAnnotations
 
 from k3s_mcp_server import __version__, provision
 from k3s_mcp_server.api import (
@@ -51,7 +50,6 @@ from k3s_mcp_server.api import (
     READ_ONLY_TOOLS,
     ApiCoverageMixin,
 )
-
 
 # Configuration
 KUBECONFIG = os.getenv("KUBECONFIG", str(Path.home() / ".kube" / "config"))
@@ -121,10 +119,10 @@ class K3sClient(ApiCoverageMixin):
         return os.path.splitext(os.path.basename(KUBECONFIG))[0] or "startup"
 
     @staticmethod
-    def _folder_clusters() -> Dict[str, str]:
+    def _folder_clusters() -> dict[str, str]:
         """Kubeconfigs in K3S_KUBECONFIG_DIR, by name. Admin kubeconfigs are skipped
         so switching clusters can never swap a scoped identity for an admin one."""
-        found: Dict[str, str] = {}
+        found: dict[str, str] = {}
         if not os.path.isdir(KUBECONFIG_DIR):
             return found
         for entry in sorted(os.listdir(KUBECONFIG_DIR)):
@@ -133,7 +131,7 @@ class K3sClient(ApiCoverageMixin):
                 found[name] = os.path.join(KUBECONFIG_DIR, entry)
         return found
 
-    def _all_clusters(self) -> Dict[str, str]:
+    def _all_clusters(self) -> dict[str, str]:
         """The folder's clusters plus the startup KUBECONFIG, by name."""
         clusters = self._folder_clusters()
         startup = os.path.realpath(KUBECONFIG)
@@ -147,7 +145,7 @@ class K3sClient(ApiCoverageMixin):
         return len(self._all_clusters()) > 1
 
     @staticmethod
-    def _describe_kubeconfig(path: str) -> Dict[str, Any]:
+    def _describe_kubeconfig(path: str) -> dict[str, Any]:
         """Server and namespace of a kubeconfig's current context. No credentials."""
         try:
             with open(path) as f:
@@ -157,7 +155,7 @@ class K3sClient(ApiCoverageMixin):
                         if c.get("name") == current), {})
             cluster = next((c.get("cluster", {}) for c in kc.get("clusters") or []
                             if c.get("name") == ctx.get("cluster")), {})
-            info: Dict[str, Any] = {"server": cluster.get("server"),
+            info: dict[str, Any] = {"server": cluster.get("server"),
                                     "namespace": ctx.get("namespace")}
         except (OSError, yaml.YAMLError) as e:
             return {"error": f"Can't read kubeconfig: {e}"}
@@ -165,7 +163,7 @@ class K3sClient(ApiCoverageMixin):
             info["warning"] = "File is readable by other users; chmod 600 it"
         return info
 
-    async def list_clusters(self) -> Dict[str, Any]:
+    async def list_clusters(self) -> dict[str, Any]:
         """List the clusters use_cluster can switch to, and which one is active."""
         active = os.path.realpath(self.kubeconfig_path)
         startup = os.path.realpath(KUBECONFIG)
@@ -183,7 +181,7 @@ class K3sClient(ApiCoverageMixin):
             ],
         }
 
-    async def use_cluster(self, name: str) -> Dict[str, Any]:
+    async def use_cluster(self, name: str) -> dict[str, Any]:
         """
         Switch every later call to another cluster, without a restart.
 
@@ -198,7 +196,7 @@ class K3sClient(ApiCoverageMixin):
             api_client = config.new_client_from_config(config_file=path)
             version = client.VersionApi(api_client).get_code()
         except Exception as e:
-            raise Exception(f"Couldn't connect to {name}, so {self.cluster_name} stays active: {e}")
+            raise Exception(f"Couldn't connect to {name}, so {self.cluster_name} stays active: {e}") from e
 
         previous = self.cluster_name
         self._connect(api_client)
@@ -212,7 +210,7 @@ class K3sClient(ApiCoverageMixin):
             "status": f"Switched from {previous} to {name}; later calls go to {name}",
         }
 
-    def _format_pod_info(self, pod) -> Dict[str, Any]:
+    def _format_pod_info(self, pod) -> dict[str, Any]:
         """Format pod information for display."""
         return {
             "name": pod.metadata.name,
@@ -236,7 +234,7 @@ class K3sClient(ApiCoverageMixin):
             "labels": pod.metadata.labels or {},
         }
 
-    def _format_deployment_info(self, deployment) -> Dict[str, Any]:
+    def _format_deployment_info(self, deployment) -> dict[str, Any]:
         """Format deployment information for display."""
         return {
             "name": deployment.metadata.name,
@@ -261,7 +259,7 @@ class K3sClient(ApiCoverageMixin):
             "selector": deployment.spec.selector.match_labels or {},
         }
 
-    def _format_service_info(self, service) -> Dict[str, Any]:
+    def _format_service_info(self, service) -> dict[str, Any]:
         """Format service information for display."""
         return {
             "name": service.metadata.name,
@@ -293,7 +291,7 @@ class K3sClient(ApiCoverageMixin):
             "labels": service.metadata.labels or {},
         }
 
-    def _format_node_info(self, node) -> Dict[str, Any]:
+    def _format_node_info(self, node) -> dict[str, Any]:
         """Format node information for display."""
         # Get node conditions
         conditions = {c.type: c.status for c in node.status.conditions or []}
@@ -332,7 +330,7 @@ class K3sClient(ApiCoverageMixin):
             "labels": node.metadata.labels or {},
         }
 
-    async def get_pods(self, namespace: Optional[str] = None, labels: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def get_pods(self, namespace: str | None = None, labels: str | None = None) -> list[dict[str, Any]]:
         """
         List pods in a namespace or across all namespaces.
 
@@ -358,7 +356,7 @@ class K3sClient(ApiCoverageMixin):
         except ApiException as e:
             raise Exception(f"Failed to list pods: {self._api_error_message(e)}") from None
 
-    async def get_deployments(self, namespace: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def get_deployments(self, namespace: str | None = None) -> list[dict[str, Any]]:
         """
         List deployments in a namespace or across all namespaces.
 
@@ -378,7 +376,7 @@ class K3sClient(ApiCoverageMixin):
         except ApiException as e:
             raise Exception(f"Failed to list deployments: {self._api_error_message(e)}") from None
 
-    async def get_deployment(self, name: str, namespace: str) -> Dict[str, Any]:
+    async def get_deployment(self, name: str, namespace: str) -> dict[str, Any]:
         """
         Get a specific deployment.
 
@@ -395,7 +393,7 @@ class K3sClient(ApiCoverageMixin):
         except ApiException as e:
             raise Exception(f"Failed to get deployment {name}: {self._api_error_message(e)}") from None
 
-    async def get_services(self, namespace: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def get_services(self, namespace: str | None = None) -> list[dict[str, Any]]:
         """
         List services in a namespace or across all namespaces.
 
@@ -415,7 +413,7 @@ class K3sClient(ApiCoverageMixin):
         except ApiException as e:
             raise Exception(f"Failed to list services: {self._api_error_message(e)}") from None
 
-    async def get_nodes(self) -> List[Dict[str, Any]]:
+    async def get_nodes(self) -> list[dict[str, Any]]:
         """
         List all nodes in the cluster.
 
@@ -429,17 +427,17 @@ class K3sClient(ApiCoverageMixin):
             raise Exception(f"Failed to list nodes: {self._api_error_message(e)}") from None
 
     @staticmethod
-    def _ts(value) -> Optional[str]:
+    def _ts(value) -> str | None:
         """ISO timestamp or None."""
         return value.isoformat() if value else None
 
     @staticmethod
-    def _images(pod_spec) -> List[str]:
+    def _images(pod_spec) -> list[str]:
         """Container images in a pod spec."""
         return [c.image for c in pod_spec.containers] if pod_spec else []
 
-    def _list(self, namespaced_fn, all_fn, namespace: Optional[str], what: str,
-              labels: Optional[str] = None):
+    def _list(self, namespaced_fn, all_fn, namespace: str | None, what: str,
+              labels: str | None = None):
         """List objects in one namespace or all of them."""
         try:
             if namespace:
@@ -448,7 +446,7 @@ class K3sClient(ApiCoverageMixin):
         except ApiException as e:
             raise Exception(f"Failed to list {what}: {self._api_error_message(e)}") from None
 
-    async def get_statefulsets(self, namespace: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def get_statefulsets(self, namespace: str | None = None) -> list[dict[str, Any]]:
         """List StatefulSets with replica counts and images."""
         items = self._list(self.apps_v1.list_namespaced_stateful_set,
                            self.apps_v1.list_stateful_set_for_all_namespaces, namespace, "statefulsets")
@@ -466,7 +464,7 @@ class K3sClient(ApiCoverageMixin):
             for s in items
         ]
 
-    async def get_daemonsets(self, namespace: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def get_daemonsets(self, namespace: str | None = None) -> list[dict[str, Any]]:
         """List DaemonSets with scheduling and readiness counts."""
         items = self._list(self.apps_v1.list_namespaced_daemon_set,
                            self.apps_v1.list_daemon_set_for_all_namespaces, namespace, "daemonsets")
@@ -485,7 +483,7 @@ class K3sClient(ApiCoverageMixin):
             for d in items
         ]
 
-    async def get_jobs(self, namespace: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def get_jobs(self, namespace: str | None = None) -> list[dict[str, Any]]:
         """List Jobs with their outcome and the CronJob that created them."""
         items = self._list(self.batch_v1.list_namespaced_job,
                            self.batch_v1.list_job_for_all_namespaces, namespace, "jobs")
@@ -516,7 +514,7 @@ class K3sClient(ApiCoverageMixin):
             })
         return jobs
 
-    async def get_cronjobs(self, namespace: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def get_cronjobs(self, namespace: str | None = None) -> list[dict[str, Any]]:
         """List CronJobs with schedule and last run times."""
         items = self._list(self.batch_v1.list_namespaced_cron_job,
                            self.batch_v1.list_cron_job_for_all_namespaces, namespace, "cronjobs")
@@ -534,12 +532,12 @@ class K3sClient(ApiCoverageMixin):
             for c in items
         ]
 
-    async def get_ingresses(self, namespace: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def get_ingresses(self, namespace: str | None = None) -> list[dict[str, Any]]:
         """List Ingresses with hosts, paths, backends, TLS and load balancer addresses."""
         items = self._list(self.networking_v1.list_namespaced_ingress,
                            self.networking_v1.list_ingress_for_all_namespaces, namespace, "ingresses")
 
-        def backend(b) -> Optional[str]:
+        def backend(b) -> str | None:
             if b is None:
                 return None
             if b.service:
@@ -573,8 +571,8 @@ class K3sClient(ApiCoverageMixin):
             })
         return ingresses
 
-    async def get_configmaps(self, namespace: Optional[str] = None,
-                             name: Optional[str] = None) -> Any:
+    async def get_configmaps(self, namespace: str | None = None,
+                             name: str | None = None) -> Any:
         """
         List ConfigMaps with their keys, or return one ConfigMap's data.
 
@@ -614,7 +612,7 @@ class K3sClient(ApiCoverageMixin):
             for c in items
         ]
 
-    async def get_pvcs(self, namespace: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def get_pvcs(self, namespace: str | None = None) -> list[dict[str, Any]]:
         """List PersistentVolumeClaims with status, size, storage class and bound volume."""
         items = self._list(self.core_v1.list_namespaced_persistent_volume_claim,
                            self.core_v1.list_persistent_volume_claim_for_all_namespaces,
@@ -633,7 +631,7 @@ class K3sClient(ApiCoverageMixin):
             for c in items
         ]
 
-    async def scale_deployment(self, name: str, namespace: str, replicas: int) -> Dict[str, Any]:
+    async def scale_deployment(self, name: str, namespace: str, replicas: int) -> dict[str, Any]:
         """
         Scale a deployment to a specific number of replicas.
 
@@ -663,7 +661,7 @@ class K3sClient(ApiCoverageMixin):
         except ApiException as e:
             raise Exception(f"Failed to scale deployment {name}: {self._api_error_message(e)}") from None
 
-    async def restart_pod(self, name: str, namespace: str) -> Dict[str, Any]:
+    async def restart_pod(self, name: str, namespace: str) -> dict[str, Any]:
         """
         Restart a pod by deleting it (will be recreated by controller).
 
@@ -702,7 +700,7 @@ class K3sClient(ApiCoverageMixin):
             raise Exception(f"Rollouts work on Deployments, StatefulSets and DaemonSets, not {kind!r}")
         return suffix
 
-    async def rollout_restart(self, kind: str, name: str, namespace: str) -> Dict[str, Any]:
+    async def rollout_restart(self, kind: str, name: str, namespace: str) -> dict[str, Any]:
         """
         Restart a workload's pods with a rolling update, like `kubectl rollout restart`.
 
@@ -717,12 +715,12 @@ class K3sClient(ApiCoverageMixin):
                 name=name, namespace=namespace, body=body, field_manager=FIELD_MANAGER)
         except ApiException as e:
             raise Exception(f"Failed to restart {self._KIND_NAMES[suffix]} {name}: "
-                            f"{self._api_error_message(e)}")
+                            f"{self._api_error_message(e)}") from None
         return {"kind": self._KIND_NAMES[suffix], "name": name, "namespace": namespace,
                 "restarted_at": now,
                 "status": "Rolling restart started; check progress with rollout_status"}
 
-    def _rollout_state(self, suffix: str, obj) -> Dict[str, Any]:
+    def _rollout_state(self, suffix: str, obj) -> dict[str, Any]:
         """Work out whether a rollout is finished, following kubectl's rules."""
         spec, status = obj.spec, obj.status
         observed = (status.observed_generation or 0) >= (obj.metadata.generation or 0)
@@ -783,7 +781,7 @@ class K3sClient(ApiCoverageMixin):
         return {"done": done, "message": message, **counts}
 
     async def rollout_status(self, kind: str, name: str, namespace: str,
-                             wait_seconds: int = 0) -> Dict[str, Any]:
+                             wait_seconds: int = 0) -> dict[str, Any]:
         """
         Report whether a workload's rollout has finished, optionally waiting for it.
 
@@ -801,7 +799,7 @@ class K3sClient(ApiCoverageMixin):
                 obj = read(name=name, namespace=namespace)
             except ApiException as e:
                 raise Exception(f"Failed to get {self._KIND_NAMES[suffix]} {name}: "
-                                f"{self._api_error_message(e)}")
+                                f"{self._api_error_message(e)}") from None
             state = self._rollout_state(suffix, obj)
             if state["done"] or state.get("failed") or asyncio.get_running_loop().time() >= deadline:
                 break
@@ -817,7 +815,7 @@ class K3sClient(ApiCoverageMixin):
             replica_sets = self.apps_v1.list_namespaced_replica_set(
                 namespace=namespace, label_selector=selector).items
         except ApiException as e:
-            raise Exception(f"Failed to read deployment {name}: {self._api_error_message(e)}")
+            raise Exception(f"Failed to read deployment {name}: {self._api_error_message(e)}") from None
 
         revisions = {}
         for rs in replica_sets:
@@ -828,7 +826,7 @@ class K3sClient(ApiCoverageMixin):
                 revisions[int(rev)] = rs
         return deployment, revisions
 
-    async def rollout_history(self, name: str, namespace: str) -> Dict[str, Any]:
+    async def rollout_history(self, name: str, namespace: str) -> dict[str, Any]:
         """List a deployment's revisions with their images and change cause."""
         deployment, revisions = self._deployment_revisions(name, namespace)
         current = (deployment.metadata.annotations or {}).get("deployment.kubernetes.io/revision")
@@ -849,7 +847,7 @@ class K3sClient(ApiCoverageMixin):
         }
 
     async def rollout_undo(self, name: str, namespace: str,
-                           to_revision: Optional[int] = None) -> Dict[str, Any]:
+                           to_revision: int | None = None) -> dict[str, Any]:
         """
         Roll a deployment back to an earlier revision, like `kubectl rollout undo`.
 
@@ -881,7 +879,7 @@ class K3sClient(ApiCoverageMixin):
             self.apps_v1.patch_namespaced_deployment(
                 name=name, namespace=namespace, body=patch, field_manager=FIELD_MANAGER)
         except ApiException as e:
-            raise Exception(f"Failed to roll back deployment {name}: {self._api_error_message(e)}")
+            raise Exception(f"Failed to roll back deployment {name}: {self._api_error_message(e)}") from None
         return {
             "name": name,
             "namespace": namespace,
@@ -892,7 +890,7 @@ class K3sClient(ApiCoverageMixin):
 
     # Nodes ------------------------------------------------------------------
 
-    async def set_node_schedulable(self, name: str, schedulable: bool) -> Dict[str, Any]:
+    async def set_node_schedulable(self, name: str, schedulable: bool) -> dict[str, Any]:
         """Cordon (schedulable=False) or uncordon (schedulable=True) a node."""
         try:
             node = self.core_v1.patch_node(
@@ -900,7 +898,7 @@ class K3sClient(ApiCoverageMixin):
                 field_manager=FIELD_MANAGER)
         except ApiException as e:
             action = "uncordon" if schedulable else "cordon"
-            raise Exception(f"Failed to {action} node {name}: {self._api_error_message(e)}")
+            raise Exception(f"Failed to {action} node {name}: {self._api_error_message(e)}") from None
         return {
             "name": name,
             "schedulable": not node.spec.unschedulable,
@@ -909,7 +907,7 @@ class K3sClient(ApiCoverageMixin):
         }
 
     @staticmethod
-    def _format_event(event) -> Dict[str, Any]:
+    def _format_event(event) -> dict[str, Any]:
         """Format an event for output."""
         last_seen = event.last_timestamp or event.event_time or event.metadata.creation_timestamp
         obj = event.involved_object
@@ -923,9 +921,9 @@ class K3sClient(ApiCoverageMixin):
             "last_seen": last_seen.isoformat() if last_seen else None,
         }
 
-    async def get_events(self, namespace: Optional[str] = None, name: Optional[str] = None,
-                         kind: Optional[str] = None, event_type: Optional[str] = None,
-                         limit: int = 50) -> List[Dict[str, Any]]:
+    async def get_events(self, namespace: str | None = None, name: str | None = None,
+                         kind: str | None = None, event_type: str | None = None,
+                         limit: int = 50) -> list[dict[str, Any]]:
         """
         List events, newest first.
 
@@ -963,7 +961,7 @@ class K3sClient(ApiCoverageMixin):
         return formatted[:limit]
 
     @staticmethod
-    def _format_container_state(state) -> Optional[Dict[str, Any]]:
+    def _format_container_state(state) -> dict[str, Any] | None:
         """Format a container state (waiting, running or terminated)."""
         if state is None:
             return None
@@ -984,7 +982,7 @@ class K3sClient(ApiCoverageMixin):
             }
         return None
 
-    async def describe_pod(self, name: str, namespace: str) -> Dict[str, Any]:
+    async def describe_pod(self, name: str, namespace: str) -> dict[str, Any]:
         """
         Describe a pod: status, conditions, container states and recent events.
 
@@ -1042,7 +1040,7 @@ class K3sClient(ApiCoverageMixin):
         }
 
     @staticmethod
-    def _format_usage(usage: Dict[str, str]) -> Dict[str, Any]:
+    def _format_usage(usage: dict[str, str]) -> dict[str, Any]:
         """Convert metrics-server quantities to millicores and MiB."""
         return {
             "cpu_millicores": round(parse_quantity(usage.get("cpu", "0")) * 1000),
@@ -1050,7 +1048,7 @@ class K3sClient(ApiCoverageMixin):
         }
 
     async def get_resource_usage(self, kind: str = "pods",
-                                 namespace: Optional[str] = None) -> List[Dict[str, Any]]:
+                                 namespace: str | None = None) -> list[dict[str, Any]]:
         """
         Get current CPU and memory usage from metrics-server.
 
@@ -1093,7 +1091,7 @@ class K3sClient(ApiCoverageMixin):
                 items = self.custom_objects.list_cluster_custom_object(group, version, "pods")
         except ApiException as e:
             if e.status == 404:
-                raise Exception("Metrics API not available: is metrics-server installed?")
+                raise Exception("Metrics API not available: is metrics-server installed?") from None
             raise Exception(f"Failed to get resource usage: {self._api_error_message(e)}") from None
 
         return [
@@ -1108,8 +1106,8 @@ class K3sClient(ApiCoverageMixin):
             for i in items.get("items", [])
         ]
 
-    async def execute_command(self, pod_name: str, namespace: str, command: List[str],
-                             container: Optional[str] = None) -> str:
+    async def execute_command(self, pod_name: str, namespace: str, command: list[str],
+                             container: str | None = None) -> str:
         """
         Execute a command in a pod.
 
@@ -1154,7 +1152,7 @@ class K3sClient(ApiCoverageMixin):
             return f"{e.status} {e.reason}"
 
     @staticmethod
-    def _content(obj) -> Dict[str, Any]:
+    def _content(obj) -> dict[str, Any]:
         """An object as a dict, minus field-ownership bookkeeping."""
         data = obj.to_dict()
         meta = data.get("metadata", {})
@@ -1162,8 +1160,8 @@ class K3sClient(ApiCoverageMixin):
             meta.pop(key, None)
         return data
 
-    async def apply_manifest(self, manifest_yaml: str, namespace: Optional[str] = None,
-                             dry_run: bool = False, force: bool = False) -> Dict[str, Any]:
+    async def apply_manifest(self, manifest_yaml: str, namespace: str | None = None,
+                             dry_run: bool = False, force: bool = False) -> dict[str, Any]:
         """
         Apply a Kubernetes manifest with server-side apply, like `kubectl apply --server-side`.
 
@@ -1189,7 +1187,7 @@ class K3sClient(ApiCoverageMixin):
             api_version = obj.get("apiVersion")
             metadata = obj.setdefault("metadata", {})
             name = metadata.get("name")
-            entry: Dict[str, Any] = {"kind": kind, "name": name}
+            entry: dict[str, Any] = {"kind": kind, "name": name}
 
             try:
                 if not kind or not api_version:
@@ -1242,7 +1240,7 @@ class K3sClient(ApiCoverageMixin):
             "results": results,
         }
 
-    def _resolve_kind(self, kind: str, api_version: Optional[str] = None):
+    def _resolve_kind(self, kind: str, api_version: str | None = None):
         """
         Find the API resource for a kind, like kubectl does.
 
@@ -1281,9 +1279,9 @@ class K3sClient(ApiCoverageMixin):
             raise Exception(f"{kind!r} is ambiguous ({options}); pass api_version")
         return found[0]
 
-    async def get_resource(self, kind: str, name: Optional[str] = None,
-                           namespace: Optional[str] = None, api_version: Optional[str] = None,
-                           labels: Optional[str] = None, limit: int = 100) -> Any:
+    async def get_resource(self, kind: str, name: str | None = None,
+                           namespace: str | None = None, api_version: str | None = None,
+                           labels: str | None = None, limit: int = 100) -> Any:
         """
         Read objects of any kind, including custom resources.
 
@@ -1314,7 +1312,7 @@ class K3sClient(ApiCoverageMixin):
                                   limit=limit)
         except ApiException as e:
             target = f"{resource.kind} {name}" if name else resource.name
-            raise Exception(f"Failed to get {target}: {self._api_error_message(e)}")
+            raise Exception(f"Failed to get {target}: {self._api_error_message(e)}") from None
 
         items = []
         for item in result.to_dict().get("items", []):
@@ -1337,8 +1335,8 @@ class K3sClient(ApiCoverageMixin):
         return response
 
     async def delete_resource(self, kind: str, name: str, namespace: str,
-                              api_version: Optional[str] = None,
-                              dry_run: bool = False) -> Dict[str, Any]:
+                              api_version: str | None = None,
+                              dry_run: bool = False) -> dict[str, Any]:
         """
         Delete a Kubernetes object of any kind, including custom resources.
 
@@ -1356,13 +1354,13 @@ class K3sClient(ApiCoverageMixin):
         obj_namespace = namespace if resource.namespaced else None
         # The API server reads delete options from the body when there is one and
         # then ignores the query string, so dryRun must go in the body too.
-        options: Dict[str, Any] = {"propagationPolicy": "Background"}
+        options: dict[str, Any] = {"propagationPolicy": "Background"}
         if dry_run:
             options["dryRun"] = ["All"]
         try:
             resource.delete(name=name, namespace=obj_namespace, body=options)
         except ApiException as e:
-            raise Exception(f"Failed to delete {resource.kind} {name}: {self._api_error_message(e)}")
+            raise Exception(f"Failed to delete {resource.kind} {name}: {self._api_error_message(e)}") from None
 
         result = {"kind": resource.kind, "api_version": resource.group_version, "name": name}
         if obj_namespace:
@@ -1370,7 +1368,7 @@ class K3sClient(ApiCoverageMixin):
         result["status"] = "Would be deleted (dry run)" if dry_run else "Deleted"
         return result
 
-    async def get_namespaces(self) -> List[Dict[str, Any]]:
+    async def get_namespaces(self) -> list[dict[str, Any]]:
         """
         List all namespaces in the cluster.
 
@@ -1391,7 +1389,7 @@ class K3sClient(ApiCoverageMixin):
         except ApiException as e:
             raise Exception(f"Failed to list namespaces: {self._api_error_message(e)}") from None
 
-    async def get_cluster_info(self) -> Dict[str, Any]:
+    async def get_cluster_info(self) -> dict[str, Any]:
         """
         Get cluster information.
 
