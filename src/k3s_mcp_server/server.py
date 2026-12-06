@@ -1502,18 +1502,18 @@ k3s = K3sClient()
 
 # What the client is told on connect, so a model asked to build a cluster knows
 # whether it can and why not
-PROVISIONING_TOOLS_NAMES = ["plan_cluster", "create_cluster", "destroy_cluster"]
+PROVISIONING_TOOLS_NAMES = ["plan_cluster", "create_cluster", "add_node", "remove_node", "destroy_cluster"]
 if PROVISIONING:
     PROVISIONING_STATUS = (
-        "Cluster building is ON (K3S_PROVISIONING=true). plan_cluster, create_cluster and "
-        "destroy_cluster run root commands over SSH with the user's key; no kubeconfig's RBAC limits "
-        "them. Always run plan_cluster first and show its steps and blockers before calling "
-        "create_cluster. Run destroy_cluster as a dry run first, show what it would remove, and get "
-        "the user's go-ahead before dry_run=false."
+        "Cluster building is ON (K3S_PROVISIONING=true). plan_cluster, create_cluster, add_node, "
+        "remove_node and destroy_cluster run root commands over SSH with the user's key; no "
+        "kubeconfig's RBAC limits them. Always run plan_cluster first and show its steps and blockers "
+        "before calling create_cluster. Run remove_node and destroy_cluster as dry runs first, show "
+        "what they would do, and get the user's go-ahead before dry_run=false."
     )
 else:
     PROVISIONING_STATUS = (
-        "Cluster building is OFF: plan_cluster, create_cluster and destroy_cluster are not available because "
+        "Cluster building is OFF: plan_cluster, create_cluster, add_node, remove_node and destroy_cluster are not available because "
         "K3S_PROVISIONING is not set to true. They run root commands over SSH with the user's key, "
         "which no kubeconfig's RBAC can limit, so they are opt-in. If the user asks to build a "
         "cluster, tell them this and that enabling it means adding K3S_PROVISIONING=true to this "
@@ -1976,6 +1976,34 @@ PROVISIONING_TOOLS = [
         },
     ),
     Tool(
+        name="add_node",
+        description="Join a machine to a cluster create_cluster built, as an agent (default) or another server, at the version the cluster runs. Checks the machine over SSH first; dry_run shows the plan. The join token is read from a server and never returned.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Cluster name, as in list_clusters"},
+                "host": {"type": "string", "description": "The new machine's IP or hostname, reachable over SSH as the cluster's SSH user"},
+                "role": {"type": "string", "enum": ["agent", "server"], "description": "agent (default) or server; servers need the etcd datastore"},
+                "dry_run": {"type": "boolean", "description": "Only check the machine and show the plan (default: false)"},
+            },
+            "required": ["name", "host"],
+        },
+    ),
+    Tool(
+        name="remove_node",
+        description="Take a node out of a cluster create_cluster built: drain it (emptyDir data is lost), delete the Node (K3s removes a server's etcd member), uninstall K3s over SSH and update the record. Dry run by default; a drain that doesn't finish stops it with the node cordoned and nothing uninstalled. Refuses the only server, and the server the kubeconfigs point at.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Cluster name, as in list_clusters"},
+                "host": {"type": "string", "description": "The node's IP or hostname, as recorded (cluster_status lists them)"},
+                "dry_run": {"type": "boolean", "description": "Only show the steps (default: true)"},
+                "force": {"type": "boolean", "description": "Also delete pods no controller manages, as kubectl drain --force (default: false)"},
+            },
+            "required": ["name", "host"],
+        },
+    ),
+    Tool(
         name="destroy_cluster",
         description="Uninstall K3s from every node of a cluster built by create_cluster, then delete its kubeconfigs and record. Defaults to a dry run that lists the nodes and files; pass dry_run=false to do it. Can't be undone: confirm with the user first. Files are kept if any node fails, so it can be retried.",
         input_schema={
@@ -2007,7 +2035,8 @@ READ_TOOLS = READ_ONLY_TOOLS | {
 # Switching clusters changes nothing in any cluster, so read-only mode keeps it
 READ_ONLY_MODE_TOOLS = READ_TOOLS | {"use_cluster"}
 DESTRUCTIVE = DESTRUCTIVE_TOOLS | {"restart_pod", "execute_command", "apply_manifest",
-                                   "delete_resource", "rollout_undo", "create_cluster", "destroy_cluster"}
+                                   "delete_resource", "rollout_undo", "create_cluster", "remove_node",
+                                   "destroy_cluster"}
 IDEMPOTENT = IDEMPOTENT_TOOLS | {"scale_deployment", "cordon_node", "uncordon_node",
                                  "apply_manifest", "delete_resource", "use_cluster"}
 
@@ -2067,12 +2096,27 @@ async def _list_distributions(a: dict) -> Any:
     return result
 
 
+async def _drain_with(api_client, node: str, force: bool) -> dict:
+    """drain_node's logic against another cluster's admin ApiClient, on a worker thread."""
+    other = object.__new__(K3sClient)
+    other.load_error, other.cluster_name = None, "(provisioning)"
+    other._connect(api_client)
+    return await asyncio.to_thread(asyncio.run, other.drain_node(
+        node, delete_emptydir_data=True, force=force, timeout_seconds=300))
+
+
 async def _build_cluster(name: str, a: dict) -> Any:
     if not PROVISIONING:
         raise ValueError(
             f"{name} is disabled: K3S_PROVISIONING isn't set to true. It runs root commands over SSH "
             "with your key, which no kubeconfig's RBAC can limit, so it's opt-in. Add "
             "K3S_PROVISIONING=true to this server's environment and restart your MCP client.")
+    if name == "add_node":
+        return await provision.add_node(a["name"], a["host"], KUBECONFIG_DIR, role=a.get("role", "agent"),
+                                        dry_run=a.get("dry_run", False))
+    if name == "remove_node":
+        return await provision.remove_node(a["name"], a["host"], KUBECONFIG_DIR, drain=_drain_with,
+                                           dry_run=a.get("dry_run", True), force=a.get("force", False))
     if name == "destroy_cluster":
         result = await provision.destroy_cluster(
             a["name"], KUBECONFIG_DIR, dry_run=a.get("dry_run", True), nodes=a.get("nodes"),
@@ -2122,6 +2166,8 @@ ROUTES: dict[str, Any] = {
     "cluster_status": lambda a: provision.cluster_status(a["name"], KUBECONFIG_DIR),
     "plan_cluster": lambda a: _build_cluster("plan_cluster", a),
     "create_cluster": lambda a: _build_cluster("create_cluster", a),
+    "add_node": lambda a: _build_cluster("add_node", a),
+    "remove_node": lambda a: _build_cluster("remove_node", a),
     "destroy_cluster": lambda a: _build_cluster("destroy_cluster", a),
     "list_clusters": lambda a: k3s.list_clusters(),
     "use_cluster": lambda a: k3s.use_cluster(name=a["name"]),

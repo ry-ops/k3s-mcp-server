@@ -181,7 +181,7 @@ K3s adds these to the Kubernetes API. Today they're reachable only through `get_
 
 1. ~~**High-availability control planes.**~~ Done: `servers`, `datastore` and `registration_address` on `create_cluster`. Was: `create_cluster` builds one server. Add `--cluster-init`
    with three or more servers on embedded etcd, and a fixed registration address.
-2. **`add_node` / `remove_node`** for existing clusters. Removing one drains it, deletes the Node and
+2. ~~**`add_node` / `remove_node`**~~ Done: dry runs, version pinning, etcd member removal checked live. Was: for existing clusters. Removing one drains it, deletes the Node and
    runs `k3s-agent-uninstall.sh`.
 3. **`etcd_snapshot`** (save, list, prune) and **`rotate_certificates`** over SSH. See K3s item 3.
 4. **`upgrade_cluster`**: through a system-upgrade-controller Plan, or node by node over SSH with a
