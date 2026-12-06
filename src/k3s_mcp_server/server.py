@@ -33,14 +33,24 @@ from typing import Any
 
 import mcp.server.stdio
 import yaml
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import best_match
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
 from kubernetes.dynamic import DynamicClient
 from kubernetes.dynamic.exceptions import NotFoundError, ResourceNotFoundError
 from kubernetes.stream import stream
 from kubernetes.utils import parse_quantity
-from mcp.server import Server
-from mcp.types import TextContent, Tool, ToolAnnotations
+from mcp.server import Server, ServerRequestContext
+from mcp.types import (
+    CallToolRequestParams,
+    CallToolResult,
+    ListToolsResult,
+    PaginatedRequestParams,
+    TextContent,
+    Tool,
+    ToolAnnotations,
+)
 
 from k3s_mcp_server import __version__, provision
 from k3s_mcp_server.api import (
@@ -1494,19 +1504,12 @@ INSTRUCTIONS = (
     "kubeconfigs in the cluster folder. " + PROVISIONING_STATUS
 )
 
-# Initialize MCP server
-try:
-    app = Server("k3s-mcp-server", version=__version__, instructions=INSTRUCTIONS)
-except TypeError:  # mcp releases before server instructions
-    app = Server("k3s-mcp-server", version=__version__)
-
-
 # Define tools
 TOOLS = [
     Tool(
         name="get_pods",
         description="List pods in a namespace or across all namespaces. Supports label selectors for filtering.",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "namespace": {
@@ -1524,7 +1527,7 @@ TOOLS = [
     Tool(
         name="get_deployments",
         description="List deployments in a namespace or across all namespaces",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "namespace": {
@@ -1537,7 +1540,7 @@ TOOLS = [
     Tool(
         name="get_deployment",
         description="Get detailed information about a specific deployment",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "Deployment name"},
@@ -1549,7 +1552,7 @@ TOOLS = [
     Tool(
         name="get_services",
         description="List services in a namespace or across all namespaces",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "namespace": {
@@ -1562,7 +1565,7 @@ TOOLS = [
     Tool(
         name="get_statefulsets",
         description="List StatefulSets in a namespace or across all namespaces, with replica counts, governing service and images",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "namespace": {
@@ -1575,7 +1578,7 @@ TOOLS = [
     Tool(
         name="get_daemonsets",
         description="List DaemonSets in a namespace or across all namespaces, with desired, ready and available counts, node selector and images",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "namespace": {
@@ -1588,7 +1591,7 @@ TOOLS = [
     Tool(
         name="get_jobs",
         description="List Jobs in a namespace or across all namespaces, with status (Complete, Failed, Running), succeeded and failed counts, times and the CronJob that created them",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "namespace": {
@@ -1601,7 +1604,7 @@ TOOLS = [
     Tool(
         name="get_cronjobs",
         description="List CronJobs in a namespace or across all namespaces, with schedule, suspended flag, active runs and last scheduled and successful times",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "namespace": {
@@ -1614,7 +1617,7 @@ TOOLS = [
     Tool(
         name="get_ingresses",
         description="List Ingresses in a namespace or across all namespaces, with class, hosts, paths and backend services, TLS hosts and load balancer addresses",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "namespace": {
@@ -1627,7 +1630,7 @@ TOOLS = [
     Tool(
         name="get_configmaps",
         description="List ConfigMaps with their keys, or pass a name to read one ConfigMap's data (long values are truncated)",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "namespace": {"type": "string", "description": "Namespace (omit to list all namespaces; with name, defaults to the default namespace)"},
@@ -1638,7 +1641,7 @@ TOOLS = [
     Tool(
         name="get_pvcs",
         description="List PersistentVolumeClaims in a namespace or across all namespaces, with status, requested and actual size, access modes, storage class and bound volume",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "namespace": {
@@ -1651,7 +1654,7 @@ TOOLS = [
     Tool(
         name="get_resource",
         description="Read objects of any kind, including custom resources such as K3s HelmCharts, Traefik IngressRoutes or cert-manager Certificates. Without a name it lists objects with a short summary; with a name it returns the whole object, with env values hidden. Secrets are refused.",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "kind": {"type": "string", "description": "Kind, plural or short name, e.g. HelmChart, certificates, sts"},
@@ -1667,7 +1670,7 @@ TOOLS = [
     Tool(
         name="rollout_status",
         description="Check whether a Deployment, StatefulSet or DaemonSet has finished rolling out, with updated, ready and available counts. Can wait for it to finish.",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "kind": {"type": "string", "enum": ["Deployment", "StatefulSet", "DaemonSet"], "description": "Workload kind (default: Deployment)"},
@@ -1681,7 +1684,7 @@ TOOLS = [
     Tool(
         name="rollout_history",
         description="List a Deployment's, StatefulSet's or DaemonSet's revisions with their images and change cause, newest first",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "kind": {"type": "string", "enum": ["Deployment", "StatefulSet", "DaemonSet"], "description": "Workload kind (default: Deployment)"},
@@ -1694,12 +1697,12 @@ TOOLS = [
     Tool(
         name="list_clusters",
         description="List the clusters this server can switch to (kubeconfigs in K3S_KUBECONFIG_DIR plus the startup KUBECONFIG), with each one's API server and which is active. Never returns credentials.",
-        inputSchema={"type": "object", "properties": {}},
+        input_schema={"type": "object", "properties": {}},
     ),
     Tool(
         name="use_cluster",
         description="Switch every later call to another cluster from list_clusters, without a restart. Checks the connection first; on failure the current cluster stays active.",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {"name": {"type": "string", "description": "Cluster name from list_clusters"}},
             "required": ["name"]
@@ -1708,12 +1711,12 @@ TOOLS = [
     Tool(
         name="list_distributions",
         description="List the Kubernetes distributions this server can build, with their status and, for K3s, the release channels and the three newest supported minor versions.",
-        inputSchema={"type": "object", "properties": {}},
+        input_schema={"type": "object", "properties": {}},
     ),
     Tool(
         name="cluster_status",
         description="Nodes, Kubernetes version and Ready state of a cluster in the kubeconfig folder, without switching to it",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {"name": {"type": "string", "description": "Cluster name from list_clusters"}},
             "required": ["name"]
@@ -1722,12 +1725,12 @@ TOOLS = [
     Tool(
         name="get_nodes",
         description="List all nodes in the cluster with resource information",
-        inputSchema={"type": "object", "properties": {}},
+        input_schema={"type": "object", "properties": {}},
     ),
     Tool(
         name="scale_deployment",
         description="Scale a deployment to a specific number of replicas",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "Deployment name"},
@@ -1740,7 +1743,7 @@ TOOLS = [
     Tool(
         name="restart_pod",
         description="Restart a pod by deleting it (will be recreated by its controller)",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "Pod name"},
@@ -1752,7 +1755,7 @@ TOOLS = [
     Tool(
         name="get_logs",
         description="Get logs from one pod, or from every pod a label selector or workload (deployment/web, job/backup) matches, like kubectl logs -l. Output is capped by tail_lines and limit_bytes.",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "pod_name": {"type": "string", "description": "Pod name (or give labels or workload)"},
@@ -1774,7 +1777,7 @@ TOOLS = [
     Tool(
         name="get_events",
         description="List cluster events, newest first. Filter by namespace, object name, kind, or type (Warning) to see why something is failing.",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "namespace": {"type": "string", "description": "Namespace to filter events (omit for all namespaces)"},
@@ -1788,7 +1791,7 @@ TOOLS = [
     Tool(
         name="describe_pod",
         description="Describe a pod: phase, conditions, each container's state, restarts, last termination reason and exit code, resources, and recent events. Environment variables are not included.",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "Pod name"},
@@ -1800,7 +1803,7 @@ TOOLS = [
     Tool(
         name="get_resource_usage",
         description="Current CPU (millicores) and memory (MiB) usage for pods or nodes, from metrics-server (bundled with K3s). Nodes include percent of allocatable.",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "kind": {"type": "string", "enum": ["pods", "nodes"], "description": "pods or nodes (default: pods)"},
@@ -1811,7 +1814,7 @@ TOOLS = [
     Tool(
         name="rollout_restart",
         description="Restart all pods of a Deployment, StatefulSet or DaemonSet with a rolling update, like kubectl rollout restart",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "kind": {"type": "string", "enum": ["Deployment", "StatefulSet", "DaemonSet"], "description": "Workload kind (default: Deployment)"},
@@ -1824,7 +1827,7 @@ TOOLS = [
     Tool(
         name="rollout_undo",
         description="Roll a Deployment, StatefulSet or DaemonSet back to an earlier revision (default: the previous one), like kubectl rollout undo",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "kind": {"type": "string", "enum": ["Deployment", "StatefulSet", "DaemonSet"], "description": "Workload kind (default: Deployment)"},
@@ -1838,7 +1841,7 @@ TOOLS = [
     Tool(
         name="cordon_node",
         description="Mark a node unschedulable so no new pods land on it; running pods stay. Needs permission to patch nodes, which deploy/rbac.yaml doesn't grant by default.",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {"name": {"type": "string", "description": "Node name"}},
             "required": ["name"]
@@ -1847,7 +1850,7 @@ TOOLS = [
     Tool(
         name="uncordon_node",
         description="Mark a node schedulable again after cordon_node",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {"name": {"type": "string", "description": "Node name"}},
             "required": ["name"]
@@ -1856,7 +1859,7 @@ TOOLS = [
     Tool(
         name="execute_command",
         description="Execute a command in a pod container",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "pod_name": {"type": "string", "description": "Pod name"},
@@ -1875,7 +1878,7 @@ TOOLS = [
     Tool(
         name="apply_manifest",
         description="Apply a Kubernetes YAML manifest with server-side apply: creates objects or updates existing ones. Accepts several documents separated by ---, and any kind the cluster knows, including custom resources.",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "manifest_yaml": {"type": "string", "description": "YAML manifest content (one or more documents)"},
@@ -1889,7 +1892,7 @@ TOOLS = [
     Tool(
         name="delete_resource",
         description="Delete a Kubernetes object of any kind, including custom resources. Accepts kind, plural or short names (Deployment, deployments, deploy).",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 "kind": {"type": "string", "description": "Kind, e.g. Pod, Deployment, ConfigMap, Ingress, or a custom resource kind"},
@@ -1904,12 +1907,12 @@ TOOLS = [
     Tool(
         name="get_namespaces",
         description="List all namespaces in the cluster",
-        inputSchema={"type": "object", "properties": {}},
+        input_schema={"type": "object", "properties": {}},
     ),
     Tool(
         name="get_cluster_info",
         description="Get cluster information including version, nodes, and namespaces",
-        inputSchema={"type": "object", "properties": {}},
+        input_schema={"type": "object", "properties": {}},
     ),
 ]
 
@@ -1928,12 +1931,12 @@ PROVISIONING_TOOLS = [
     Tool(
         name="plan_cluster",
         description="Dry run for create_cluster: checks each node over SSH (reachable, passwordless sudo, CPU and RAM, K3s not already installed, can download K3s) and lists the steps. Changes nothing.",
-        inputSchema={"type": "object", "properties": _NODES_SCHEMA, "required": ["name", "nodes"]},
+        input_schema={"type": "object", "properties": _NODES_SCHEMA, "required": ["name", "nodes"]},
     ),
     Tool(
         name="create_cluster",
         description="Build a cluster over SSH: K3s server on the first node, agents on the rest, wait until Ready, then write an admin kubeconfig and a scoped one (k3s-mcp service account) to the kubeconfig folder. Returns paths and a CA fingerprint, never tokens or kubeconfig contents. Run plan_cluster first.",
-        inputSchema={
+        input_schema={
             "type": "object",
             "properties": {
                 **_NODES_SCHEMA,
@@ -1967,14 +1970,13 @@ IDEMPOTENT = IDEMPOTENT_TOOLS | {"scale_deployment", "cordon_node", "uncordon_no
 for _tool in TOOLS + PROVISIONING_TOOLS:
     _read = _tool.name in READ_TOOLS
     _tool.annotations = ToolAnnotations(
-        readOnlyHint=_read,
-        destructiveHint=None if _read else _tool.name in DESTRUCTIVE,
-        idempotentHint=None if _read else _tool.name in IDEMPOTENT,
-        openWorldHint=_tool.name in ("list_distributions", "plan_cluster", "create_cluster"),
+        read_only_hint=_read,
+        destructive_hint=None if _read else _tool.name in DESTRUCTIVE,
+        idempotent_hint=None if _read else _tool.name in IDEMPOTENT,
+        open_world_hint=_tool.name in ("list_distributions", "plan_cluster", "create_cluster"),
     )
 
 
-@app.list_tools()
 async def list_tools() -> list[Tool]:
     """List available tools."""
     tools = TOOLS + PROVISIONING_TOOLS if PROVISIONING else TOOLS
@@ -2182,7 +2184,6 @@ async def _run(name: str, arguments: dict) -> Any:
     return await asyncio.to_thread(asyncio.run, _route(name, arguments))
 
 
-@app.call_tool()
 async def call_tool(name: str, arguments: Any) -> list[TextContent]:
     """
     Handle tool calls from Claude.
@@ -2223,12 +2224,53 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent]:
         return content
 
     except Exception as e:
-        # Raising lets the MCP SDK return the message with isError: true, so
-        # clients can tell a failure from a result without parsing the text
+        # _on_call_tool turns this into a result with isError: true, so clients
+        # can tell a failure from a result without parsing the text
         where = f" on {k3s.cluster_name}" if k3s.multi_cluster() else ""
         error_msg = f"Error executing {name}{where}: {str(e)}"
         print(error_msg, file=sys.stderr)
         raise Exception(error_msg) from e
+
+
+# Arguments are checked against each tool's input schema before it runs; the
+# 1.x SDK did this itself, the 2.x lowlevel Server leaves it to the handler
+_VALIDATORS = {t.name: Draft202012Validator(t.input_schema) for t in TOOLS + PROVISIONING_TOOLS}
+
+
+def _error(text: str) -> CallToolResult:
+    return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
+
+
+async def _on_list_tools(ctx: ServerRequestContext,
+                         params: PaginatedRequestParams | None) -> ListToolsResult:
+    return ListToolsResult(tools=await list_tools())
+
+
+async def _on_call_tool(ctx: ServerRequestContext, params: CallToolRequestParams) -> CallToolResult:
+    """
+    The MCP tools/call handler. Failures come back as results with isError: true,
+    not as JSON-RPC errors, so the model sees the message and can correct itself.
+    """
+    arguments = dict(params.arguments or {})
+    validator = _VALIDATORS.get(params.name)
+    if validator:
+        problem = best_match(validator.iter_errors(arguments))
+        if problem:
+            where = ".".join(str(p) for p in problem.absolute_path)
+            return _error(f"Input validation error{f' at {where}' if where else ''}: {problem.message}")
+    try:
+        return CallToolResult(content=await call_tool(params.name, arguments))
+    except Exception as e:
+        return _error(str(e))
+
+
+app = Server(
+    "k3s-mcp-server",
+    version=__version__,
+    instructions=INSTRUCTIONS,
+    on_list_tools=_on_list_tools,
+    on_call_tool=_on_call_tool,
+)
 
 
 async def main():

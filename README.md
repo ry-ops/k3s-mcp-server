@@ -264,7 +264,7 @@ Planned, not built yet:
 
 - [ ] **More distributions.** RKE2 and kubeadm for `create_cluster`, then Talos; highly available control planes; a teardown tool.
 - [ ] **Follow logs.** Stream new lines from a pod instead of returning the last *N*.
-- [ ] **MCP SDK 2.x.** Move from the 1.x low-level server, adding structured output.
+- [ ] **Structured output.** Return `structuredContent` with an output schema alongside the JSON text. (The move to MCP SDK 2.x is done.)
 
 ## 🧱 Project layout
 

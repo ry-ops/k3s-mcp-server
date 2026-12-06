@@ -66,8 +66,9 @@ Each item says **why** it matters. Strike an item through, or move it to **Done*
    `_rollout_state`, and `call_tool` routing with a faked client, and run an integration job against a
    throwaway K3s (k3d or `rancher/k3s` in Docker) in CI.
 3. ~~**A CHANGELOG.**~~ Done in 1.7.1: `CHANGELOG.md`. Releases are only in PR titles. Keep a `CHANGELOG.md` and tag each version.
-4. **The MCP SDK pin.** `mcp>=1.0.0,<2` holds the server on the 1.x low-level API. Plan a move to
-   mcp 2.x (`MCPServer`) and test it. The `except TypeError` fallback for `instructions` can go then.
+4. ~~**The MCP SDK pin.**~~ Done: the server runs on mcp 2.3 (`mcp>=2.3.0,<3`), still on the
+   lowlevel `Server`, with `on_list_tools` and `on_call_tool` handlers. The `except TypeError`
+   fallback for `instructions` is gone. Structured output (§3.3) is next.
 5. ~~**The kubernetes-client range.**~~ Done in 1.7.0: CI tests 29.0.0 and the locked version. `kubernetes>=29.0.0` spans the 36.0.0 attribute rename that caused
    #22. Run CI on the lowest and the newest supported version, or raise the floor.
 

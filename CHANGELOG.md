@@ -3,6 +3,15 @@
 Notable changes to k3s-mcp-server. Versions follow [semantic versioning](https://semver.org/);
 each one has a [GitHub release](https://github.com/ry-ops/k3s-mcp-server/releases) with fuller notes.
 
+## Unreleased
+
+### Changed
+- **MCP Python SDK 2.x.** The server now needs `mcp>=2.3.0,<3` (was `<2`). It still uses the
+  lowlevel `Server`, now with `on_list_tools` and `on_call_tool` handlers. Tool failures still
+  come back as results with `isError: true`, and arguments are still checked against each tool's
+  input schema before it runs; both are now done by the server, since the 2.x lowlevel API dropped them.
+  Run `uv sync` after pulling. Nothing changes for MCP clients.
+
 ## 1.7.1 — 2026-12-06
 
 Hardening. No new tools.

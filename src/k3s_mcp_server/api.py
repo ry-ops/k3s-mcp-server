@@ -1667,7 +1667,7 @@ def _tool(name: str, description: str, properties: dict | None = None,
     schema: dict = {"type": "object", "properties": properties or {}}
     if required:
         schema["required"] = required
-    return Tool(name=name, description=description, inputSchema=schema)
+    return Tool(name=name, description=description, input_schema=schema)
 
 
 _NS = {"type": "string", "description": "Namespace (default: default)"}
