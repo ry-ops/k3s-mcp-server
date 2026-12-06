@@ -3,6 +3,12 @@
 Notable changes to k3s-mcp-server. Versions follow [semantic versioning](https://semver.org/);
 each one has a [GitHub release](https://github.com/ry-ops/k3s-mcp-server/releases) with fuller notes.
 
+## Unreleased
+
+### Changed
+- Tool calls are routed through a table (`ROUTES`) instead of a 40-branch `if/elif` chain; a test
+  requires exactly one route per tool. No change in behaviour.
+
 ## 1.8.0 — 2026-12-06
 
 ### Added

@@ -81,8 +81,8 @@ Each item says **why** it matters. Strike an item through, or move it to **Done*
    cluster. RBAC already enforces this, but hiding the tools stops the model from trying them.
 3. ~~**Structured output.**~~ Done: every JSON tool returns `structuredContent` and declares an `outputSchema` (exact for pods, deployments, nodes and events). Was: Return `structuredContent` with an `outputSchema` alongside the JSON text,
    so clients can render results without parsing them.
-4. **A dispatch table instead of the `if/elif` chain** in `call_tool`. Map each tool to a handler and
-   its defaults in one place, so a new tool is one entry, not three edits.
+4. ~~**A dispatch table instead of the `if/elif` chain**~~ Done: `ROUTES` in `server.py` maps each tool
+   to its handler and defaults, and a test requires exactly one route per tool.
 5. **Resources and prompts.** Expose cluster info and `api-resources` as MCP resources. Add prompts
    for common jobs: "why is this pod failing", "is this rollout healthy", "what changed in this
    namespace".
