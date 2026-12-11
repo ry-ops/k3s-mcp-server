@@ -66,3 +66,6 @@ logs/
 # Documentation
 docs/_build/
 .provisioning/
+
+# GitHub Pages build output (site/build.py)
+_site/
