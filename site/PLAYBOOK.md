@@ -96,6 +96,13 @@ Each new site meets every line, or says in its pull request why a line doesn't a
       Kubernetes API call and the RBAC each tool needs), and a test fails if one is missing.
 - [ ] The build is reproducible: dates come from the last commit, and a test builds twice and
       compares.
+- [ ] **The footer's about text names Ryan and reads for people who don't write code.** It opens
+      "Hi, I'm Ryan", says ry-ops is the name I make things under, says in plain words what the
+      project does (and, where someone else makes the product it works with, that they don't make
+      this one), and points to ry-ops.dev. No jargon: not "push to main", "drift", "repository",
+      "README", "registry", "fork" or "in the open"; "rebuilds itself every time I make a change"
+      says the same thing. Say "free" only where the project has an open licence. A test checks the
+      name, ry-ops.dev and the banned words. (Carried over from m5stack-lab/Liner.)
 
 ## What this site added over m0n0
 

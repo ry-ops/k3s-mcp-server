@@ -2,6 +2,7 @@
 repository: version, summary, tool counts, the FAQ (every answer is a README passage) and the
 quick-start steps."""
 
+import html
 import json
 import pathlib
 import re
@@ -115,3 +116,15 @@ def test_social_card_shows_current_counts(server_module):
     If this fails, run: uv run python site/build.py --og (needs rsvg-convert)."""
     stamp = json.loads((ROOT / "site" / "og.json").read_text())
     assert stamp == _site()["og_stamp"]()
+
+
+def test_footer_about_is_plain(server_module, tmp_path):
+    """The footer's about text names Ryan and reads for people who don't write code."""
+    _site()["build"](tmp_path)
+    about = (tmp_path / "index.html").read_text().split('<div class="me">', 1)[1].split("</div>", 1)[0]
+    text = html.unescape(re.sub(r"<[^>]+>", "", about))
+    assert "Hi, I'm Ryan" in text
+    assert "ry-ops.dev" in text
+    assert "free for anyone to use under the MIT license" in text
+    for word in ("push", "main", "drift", "repository", "repo", "README", "firmware", "commit", "deploy", "in the open", "registry", "fork"):
+        assert not re.search(rf"\b{re.escape(word)}\b", text), f"footer about uses jargon: {word!r}"
